@@ -12,10 +12,10 @@
 #include <assimp/postprocess.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef linux
+#ifdef __APPLE__
 #include <sys/_pthread/_pthread_mutex_t.h>
 #else
-#include "pthread.h"
+#include <pthread.h>
 #endif
 #include <vulkan/vulkan_core.h>
 
@@ -114,7 +114,7 @@ typedef struct TextureLoadParams
     unsigned        textureType;
     pthread_mutex_t *texVecMutex;
 } TextureLoadParams;
-FDN_VEC_DEFINE(TextureLoadParams, TextureLoadParamVec)
+FDN_VEC_DEFINE(TextureLoadParams, TextureLoadParamVec);
 
 static void _texture_data_load(void *data)
 {
@@ -130,6 +130,8 @@ static void _texture_data_load(void *data)
 
     stbi_uc *pixels = stbi_load_from_memory(img.data, (int)img.size, &w, &h, &channels, 4);
     munmap(img.data, img.size);
+
+    // stbi_uc *pixels = stbi_load(params->path, &w, &h, &channels, 4);
 
     if (pixels)
     {

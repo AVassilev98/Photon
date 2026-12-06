@@ -4,6 +4,7 @@
 #include "foundation/bitvec.h"
 #include "foundation/vec.h"
 #include "photon/photon_device.h"
+#include "photon/photon_window.h"
 #include <stdint.h>
 #include <vulkan/vulkan_core.h>
 #include "vk_mem_alloc.h"
@@ -88,6 +89,7 @@ typedef struct PhDevice {
     VkDescriptorPool           descriptorPool;
 
     VkSurfaceKHR               surface;
+    PhWindowHandle             window;
     PhPresentOptions           presentOptions;
 
     PhPerFrameResourceVec      perFrameResources;

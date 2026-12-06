@@ -599,6 +599,24 @@ static bool _ph_requested_present_mode_in_list(VkPresentModeKHR desiredMode, VkP
 }
 
 
+/*
+ * currentExtent of 0xFFFFFFFF means the surface size is set by the swapchain
+ * (e.g. Wayland), so take the framebuffer size clamped to the surface limits.
+ */
+static VkExtent2D _ph_choose_swapchain_extent(const VkSurfaceCapabilitiesKHR *pCaps, PhWindowHandle hWindow)
+{
+    if (pCaps->currentExtent.width != UINT32_MAX)
+        return pCaps->currentExtent;
+
+    PhExtent2D fb = ph_window_get_extent(hWindow);
+    VkExtent2D extent = { fb.width, fb.height };
+    if (extent.width  < pCaps->minImageExtent.width)  extent.width  = pCaps->minImageExtent.width;
+    if (extent.width  > pCaps->maxImageExtent.width)  extent.width  = pCaps->maxImageExtent.width;
+    if (extent.height < pCaps->minImageExtent.height) extent.height = pCaps->minImageExtent.height;
+    if (extent.height > pCaps->maxImageExtent.height) extent.height = pCaps->maxImageExtent.height;
+    return extent;
+}
+
 static PhStatus _frame_sync_create(PhDeviceHandle hDevice, void *userdata, uint32_t frameIndex, void *out)
 {
     (void)userdata;
@@ -766,7 +784,7 @@ PhStatus ph_device_window_attach(PhDeviceHandle hDevice, PhWindowHandle hWindow,
     if (surfaceCapabilities.maxImageCount > 0 && imageCount > surfaceCapabilities.maxImageCount)
         imageCount = surfaceCapabilities.maxImageCount;
 
-    VkExtent2D extent = surfaceCapabilities.currentExtent;
+    VkExtent2D extent = _ph_choose_swapchain_extent(&surfaceCapabilities, hWindow);
 
     VkSwapchainCreateInfoKHR swapchainInfo = {
         .sType            = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -792,6 +810,7 @@ PhStatus ph_device_window_attach(PhDeviceHandle hDevice, PhWindowHandle hWindow,
     hDevice->swapchainFormat = opts.format.format;
     hDevice->swapchainExtent = extent;
     hDevice->surface         = hSurface;
+    hDevice->window          = hWindow;
     hDevice->presentOptions  = opts;
 
     PH_PROPAGATE_GOTO(PH_LOG_ERROR, _ph_swapchain_create_resources(hDevice), status, cleanup);
@@ -820,7 +839,7 @@ PhStatus ph_device_swapchain_recreate(PhDeviceHandle hDevice)
     PH_VK_CHECK(PH_LOG_ERROR,
         vkGetPhysicalDeviceSurfaceCapabilitiesKHR(hDevice->physDevice, hDevice->surface, &surfaceCaps));
 
-    VkExtent2D extent = surfaceCaps.currentExtent;
+    VkExtent2D extent = _ph_choose_swapchain_extent(&surfaceCaps, hDevice->window);
     if (extent.width == 0 || extent.height == 0)
     {
         vkDestroySwapchainKHR(hDevice->device, oldSwapchain, NULL);
