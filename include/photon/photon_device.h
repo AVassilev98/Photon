@@ -157,6 +157,7 @@ struct PhPipeline;
 
 PhStatus ph_devices_enumerate(PhInstanceHandle hInstance, PhCapability caps, PhDeviceInfoSpan *ppDeviceInfo);
 
+PhStatus ph_device_surface_format_supported(PhDeviceHandle hDevice, PhWindowHandle hWindow, VkSurfaceFormatKHR format, bool *pSupported);
 PhStatus ph_device_window_attach(PhDeviceHandle hDevice, PhWindowHandle hWindow, PhPresentOptions opts);
 PhStatus ph_device_swapchain_recreate(PhDeviceHandle hDevice);
 PhStatus ph_device_extent_get(PhDeviceHandle hDevice, PhExtent2D *pExtent);

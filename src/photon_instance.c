@@ -10,6 +10,22 @@ static const char *s_validationLayers[] = {
     "VK_LAYER_KHRONOS_validation",
 };
 
+static bool _instance_extension_available(const char *name)
+{
+    uint32_t count = 0;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS || count == 0)
+        return false;
+    VkExtensionProperties *props = malloc(sizeof(*props) * count);
+    if (!props)
+        return false;
+    bool found = false;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &count, props) == VK_SUCCESS)
+        for (uint32_t i = 0; i < count && !found; i++)
+            found = strcmp(props[i].extensionName, name) == 0;
+    free(props);
+    return found;
+}
+
 static bool isValidationLayer(const char *name)
 {
     for (size_t i = 0; i < PH_NUM_ELEMS(s_validationLayers); i++)
@@ -98,6 +114,9 @@ PhStatus ph_create_instance(PhInstanceSettings *settings, PhInstanceHandle *out)
 #ifdef __APPLE__
     extraExtensions += 1; /* VK_KHR_portability_enumeration */
 #endif
+    /* HDR and wide-gamut swapchain colour spaces, where the driver has them. */
+    bool colorSpaces = _instance_extension_available(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+    extraExtensions += colorSpaces ? 1 : 0;
     PH_MALLOC_GOTO(PH_LOG_ERROR, ppExtensionNames, sizeof(char *) * (windowExtensionCount + extraExtensions), status, exit);
 
     PH_PROPAGATE_GOTO(PH_LOG_ERROR, ph_window_get_required_extensions(ppExtensionNames, &windowExtensionCount), status, exit);
@@ -109,6 +128,8 @@ PhStatus ph_create_instance(PhInstanceSettings *settings, PhInstanceHandle *out)
 #ifdef __APPLE__
     ppExtensionNames[enabledExtensionCount++] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
 #endif
+    if (colorSpaces)
+        ppExtensionNames[enabledExtensionCount++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
 
     VkApplicationInfo appInfo = {
         .sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO,

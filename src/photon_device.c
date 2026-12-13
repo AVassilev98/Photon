@@ -732,6 +732,25 @@ static PhStatus _ph_per_frame_resources_recreate(PhDeviceHandle hDevice, PhExten
     return PH_SUCCESS;
 }
 
+PhStatus ph_device_surface_format_supported(PhDeviceHandle hDevice, PhWindowHandle hWindow, VkSurfaceFormatKHR format, bool *pSupported)
+{
+    PH_NULL_CHECK(PH_LOG_ERROR, hDevice);
+    PH_NULL_CHECK(PH_LOG_ERROR, hWindow);
+    PH_NULL_CHECK(PH_LOG_ERROR, pSupported);
+
+    PhSurfaceHandle hSurface = NULL;
+    PH_CHECK(PH_LOG_ERROR, ph_window_get_surface(hWindow, &hSurface));
+    uint32_t count = 0;
+    PH_VK_CHECK(PH_LOG_ERROR, vkGetPhysicalDeviceSurfaceFormatsKHR(hDevice->physDevice, hSurface, &count, NULL));
+    VkSurfaceFormatKHR *pFormats = malloc(sizeof(*pFormats) * (count ? count : 1));
+    PH_CHECK_OR_RETURN(PH_LOG_ERROR, pFormats != NULL, PH_ERR_OUT_OF_MEMORY);
+    VkResult result = vkGetPhysicalDeviceSurfaceFormatsKHR(hDevice->physDevice, hSurface, &count, pFormats);
+    *pSupported = result == VK_SUCCESS && _ph_requested_surface_format_in_list(format, pFormats, count);
+    free(pFormats);
+    PH_VK_CHECK(PH_LOG_ERROR, result);
+    return PH_SUCCESS;
+}
+
 PhStatus ph_device_window_attach(PhDeviceHandle hDevice, PhWindowHandle hWindow, PhPresentOptions opts)
 {
     PhStatus status = PH_SUCCESS;
