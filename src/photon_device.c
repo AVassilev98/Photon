@@ -1064,6 +1064,13 @@ PhStatus ph_device_queue_submit(PhDeviceHandle hDevice, PhQueueType type, PhQueu
     return PH_SUCCESS;
 }
 
+PhStatus ph_device_wait_idle(PhDeviceHandle hDevice)
+{
+    PH_NULL_CHECK(PH_LOG_ERROR, hDevice);
+    PH_VK_CHECK(PH_LOG_ERROR, vkDeviceWaitIdle(hDevice->device));
+    return PH_SUCCESS;
+}
+
 PhStatus ph_device_present(PhDeviceHandle hDevice, PhSemaphore *pWaitSemaphores, size_t numSemaphores)
 {
     VkResult presentStatus = VK_SUCCESS;
@@ -1223,6 +1230,8 @@ static PhStatus _ph_device_staging_buffer_reclaim(PhDeviceHandle hDevice)
         if (vkGetFenceStatus(hDevice->device, transfer->transferComplete) == VK_SUCCESS)
         {
             StagingBufferFreeBitVec_unset_range(&hDevice->stagingBufferAllocations, transfer->startChunk, transfer->numChunks);
+            vkDestroyFence(hDevice->device, transfer->transferComplete, NULL);
+            ph_device_command_buffer_destroy(hDevice, transfer->queueType, 1, &transfer->commandBuffer);
             PhTransferVector_swap_remove(&hDevice->activeTransfers, i);
         }
         else
@@ -1234,39 +1243,60 @@ static PhStatus _ph_device_staging_buffer_reclaim(PhDeviceHandle hDevice)
     return PH_SUCCESS;
 }
 
+/* Find numChunks free staging chunks. When the buffer is full, frees the space of
+ * finished transfers, and if that isn't enough, waits for in-flight ones. */
+static PhStatus _ph_device_staging_alloc(PhDeviceHandle hDevice, uint32_t numChunks, uint32_t *pStartChunk)
+{
+    size_t totalChunks = StagingBufferFreeBitVec_len(&hDevice->stagingBufferAllocations);
+    PH_CHECK_OR_RETURN(PH_LOG_ERROR, numChunks <= totalChunks, PH_ERR_INVALID_ARG);
+
+    for (;;)
+    {
+        uint32_t startChunk = 0;
+        uint32_t idx        = 0;
+        while (startChunk + numChunks <= totalChunks &&
+               !StagingBufferFreeBitVec_all_clear(&hDevice->stagingBufferAllocations, startChunk, numChunks, &idx))
+        {
+            startChunk = idx + 1;
+        }
+        if (startChunk + numChunks <= totalChunks)
+        {
+            *pStartChunk = startChunk;
+            return PH_SUCCESS;
+        }
+
+        if (hDevice->activeTransfers.len == 0)
+            return PH_ERR_OUT_OF_MEMORY;
+
+        size_t   fenceCount = hDevice->activeTransfers.len;
+        VkFence *fences     = malloc(sizeof(VkFence) * fenceCount);
+        PH_CHECK_OR_RETURN(PH_LOG_ERROR, fences != NULL, PH_ERR_OUT_OF_MEMORY);
+        for (size_t i = 0; i < fenceCount; i++)
+            fences[i] = hDevice->activeTransfers.data[i].transferComplete;
+        VkResult waitResult = vkWaitForFences(hDevice->device, (uint32_t)fenceCount, fences, VK_FALSE, UINT64_MAX);
+        free(fences);
+        PH_VK_CHECK(PH_LOG_ERROR, waitResult);
+        PH_CHECK(PH_LOG_ERROR, _ph_device_staging_buffer_reclaim(hDevice));
+    }
+}
+
 PhStatus ph_device_buffer_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t size, PhBuffer dest)
 {
     PhStatus        status     = PH_SUCCESS;
     VkCommandBuffer cmd        = VK_NULL_HANDLE;
     VkFence         fence      = VK_NULL_HANDLE;
     uint32_t        startChunk = 0;
-    uint32_t        idx        = 0;
+    bool            reserved   = false;
 
     PH_NULL_CHECK(PH_LOG_ERROR, cpuData);
     PH_CHECK_OR_RETURN(PH_LOG_ERROR, size > 0, PH_ERR_INVALID_ARG);
     PH_CHECK_OR_RETURN(PH_LOG_ERROR, hDevice->stagingBuffer.hostPtr != NULL, PH_ERR_INVALID_STATE);
 
-    uint32_t numChunks   = (size + PH_ALLOCATION_GRANULARITY - 1) / PH_ALLOCATION_GRANULARITY;
-    size_t   totalChunks = StagingBufferFreeBitVec_len(&hDevice->stagingBufferAllocations);
-    PH_CHECK_OR_RETURN(PH_LOG_ERROR, numChunks <= totalChunks, PH_ERR_INVALID_ARG);
-
-    while (startChunk + numChunks <= totalChunks &&
-           !StagingBufferFreeBitVec_all_clear(&hDevice->stagingBufferAllocations, startChunk, numChunks, &idx))
-    {
-        startChunk = idx + 1;
-    }
-    // If we have run out of memory, try to reclaim, then run again
-    PH_CHECK(PH_LOG_ERROR, _ph_device_staging_buffer_reclaim(hDevice));
-    while (startChunk + numChunks <= totalChunks &&
-           !StagingBufferFreeBitVec_all_clear(&hDevice->stagingBufferAllocations, startChunk, numChunks, &idx))
-    {
-        startChunk = idx + 1;
-    }
-
-    // Error if we still can't find space after reclaiming
-    PH_CHECK_GOTO(PH_LOG_ERROR, startChunk + numChunks <= totalChunks, PH_ERR_OUT_OF_MEMORY, status, exit);
+    uint32_t numChunks = (size + PH_ALLOCATION_GRANULARITY - 1) / PH_ALLOCATION_GRANULARITY;
+    PH_PROPAGATE_GOTO(PH_LOG_ERROR, _ph_device_staging_alloc(hDevice, numChunks, &startChunk), status, exit);
 
     StagingBufferFreeBitVec_set_range(&hDevice->stagingBufferAllocations, startChunk, numChunks);
+    reserved = true;
     memcpy((uint8_t *)hDevice->stagingBuffer.hostPtr + (size_t)startChunk * PH_ALLOCATION_GRANULARITY,
            cpuData, size);
     vmaFlushAllocation(hDevice->allocator, hDevice->stagingBuffer.allocation,
@@ -1313,6 +1343,7 @@ PhStatus ph_device_buffer_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t
                 .startChunk = startChunk, 
                 .numChunks = numChunks,
                 .commandBuffer = cmd,
+                .queueType = PH_QUEUE_TYPE_TRANSFER_BIT,
             })),
         PH_ERR_OUT_OF_MEMORY, status, exit);
 
@@ -1321,7 +1352,7 @@ PhStatus ph_device_buffer_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t
 exit:
     if (fence      != VK_NULL_HANDLE) vkDestroyFence(hDevice->device, fence, NULL);
     if (cmd        != VK_NULL_HANDLE) ph_device_command_buffer_destroy(hDevice, PH_QUEUE_TYPE_TRANSFER_BIT, 1, &cmd);
-    if (startChunk != UINT32_MAX)     StagingBufferFreeBitVec_unset_range(&hDevice->stagingBufferAllocations, startChunk, numChunks);
+    if (reserved)                     StagingBufferFreeBitVec_unset_range(&hDevice->stagingBufferAllocations, startChunk, numChunks);
     return status;
 }
 
@@ -1436,7 +1467,6 @@ PhStatus ph_device_image_upload_levels(PhDeviceHandle hDevice, const void *cpuDa
     VkCommandBuffer cmd        = VK_NULL_HANDLE;
     VkFence         fence      = VK_NULL_HANDLE;
     uint32_t        startChunk = 0;
-    uint32_t        idx        = 0;
     bool            reserved   = false;
 
     PH_NULL_CHECK(PH_LOG_ERROR, cpuData);
@@ -1453,23 +1483,8 @@ PhStatus ph_device_image_upload_levels(PhDeviceHandle hDevice, const void *cpuDa
         PH_CHECK_OR_RETURN(PH_LOG_ERROR, pLevelOffsets[i] < size && (pLevelOffsets[i] % 4) == 0, PH_ERR_INVALID_ARG);
     }
 
-    uint32_t numChunks   = (size + PH_ALLOCATION_GRANULARITY - 1) / PH_ALLOCATION_GRANULARITY;
-    size_t   totalChunks = StagingBufferFreeBitVec_len(&hDevice->stagingBufferAllocations);
-    PH_CHECK_OR_RETURN(PH_LOG_ERROR, numChunks <= totalChunks, PH_ERR_INVALID_ARG);
-
-    while (startChunk + numChunks <= totalChunks &&
-           !StagingBufferFreeBitVec_all_clear(&hDevice->stagingBufferAllocations, startChunk, numChunks, &idx))
-    {
-        startChunk = idx + 1;
-    }
-    PH_CHECK(PH_LOG_ERROR, _ph_device_staging_buffer_reclaim(hDevice));
-    startChunk = 0;
-    while (startChunk + numChunks <= totalChunks &&
-           !StagingBufferFreeBitVec_all_clear(&hDevice->stagingBufferAllocations, startChunk, numChunks, &idx))
-    {
-        startChunk = idx + 1;
-    }
-    PH_CHECK_GOTO(PH_LOG_ERROR, startChunk + numChunks <= totalChunks, PH_ERR_OUT_OF_MEMORY, status, exit);
+    uint32_t numChunks = (size + PH_ALLOCATION_GRANULARITY - 1) / PH_ALLOCATION_GRANULARITY;
+    PH_PROPAGATE_GOTO(PH_LOG_ERROR, _ph_device_staging_alloc(hDevice, numChunks, &startChunk), status, exit);
 
     StagingBufferFreeBitVec_set_range(&hDevice->stagingBufferAllocations, startChunk, numChunks);
     reserved = true;
@@ -1577,6 +1592,7 @@ PhStatus ph_device_image_upload_levels(PhDeviceHandle hDevice, const void *cpuDa
                 .startChunk       = startChunk,
                 .numChunks        = numChunks,
                 .commandBuffer    = cmd,
+                .queueType        = PH_QUEUE_TYPE_GRAPHICS_BIT,
             })),
         PH_ERR_OUT_OF_MEMORY, status, exit);
 
@@ -1658,11 +1674,11 @@ PhStatus ph_device_sampler_create(PhDeviceHandle hDevice, const PhSamplerCreateI
         .mipLodBias       = 0.0f,
         .anisotropyEnable = pInfo->anisotropyEnable,
         .maxAnisotropy    = maxAniso,
-        .compareEnable    = VK_FALSE,
-        .compareOp        = VK_COMPARE_OP_ALWAYS,
+        .compareEnable    = pInfo->compareEnable,
+        .compareOp        = pInfo->compareEnable ? pInfo->compareOp : VK_COMPARE_OP_ALWAYS,
         .minLod           = 0.0f,
         .maxLod           = VK_LOD_CLAMP_NONE,
-        .borderColor      = VK_BORDER_COLOR_INT_OPAQUE_BLACK,
+        .borderColor      = pInfo->borderColor,
         .unnormalizedCoordinates = VK_FALSE,
     };
 

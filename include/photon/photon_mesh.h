@@ -48,6 +48,8 @@ typedef struct PhMesh {
     PhBuffer gpuIndexBuffer;
     PhSubMeshVec subMeshes;
     MaterialVec materials;
+    vec3 boundsMin;
+    vec3 boundsMax;
 } PhMesh;
 
 

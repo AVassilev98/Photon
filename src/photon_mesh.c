@@ -332,6 +332,14 @@ static PhStatus _mesh_create_from_view(PhDeviceHandle hDevice, const PhMeshFileV
         });
     }
 
+    glm_vec3_copy((float *)view->vertices[0].position, out->boundsMin);
+    glm_vec3_copy((float *)view->vertices[0].position, out->boundsMax);
+    for (uint32_t v = 1; v < h->vertexCount; v++)
+    {
+        glm_vec3_minv(out->boundsMin, (float *)view->vertices[v].position, out->boundsMin);
+        glm_vec3_maxv(out->boundsMax, (float *)view->vertices[v].position, out->boundsMax);
+    }
+
     PhVertexSpan vertSpan = PhVertexSpan_from((PhVertex *)view->vertices, h->vertexCount);
     PhIndexSpan  idxSpan  = PhIndexSpan_from((uint32_t *)view->indices, h->indexCount);
     PhStatus     status   = ph_mesh_create(hDevice, vertSpan, idxSpan, out);

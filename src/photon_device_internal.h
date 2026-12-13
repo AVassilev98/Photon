@@ -17,6 +17,7 @@
 typedef struct PhTransfer {
     VkFence         transferComplete;
     VkCommandBuffer commandBuffer;
+    PhQueueType     queueType;
     uint32_t        startChunk;
     uint32_t        numChunks;
 } PhTransfer;

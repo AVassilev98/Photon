@@ -55,6 +55,9 @@ typedef struct PhSamplerCreateInfo {
     VkSamplerAddressMode   addressModeW;
     VkBool32               anisotropyEnable;
     float                  maxAnisotropy;
+    VkBool32               compareEnable;
+    VkCompareOp            compareOp;
+    VkBorderColor          borderColor;
 } PhSamplerCreateInfo;
 
 typedef enum PhQueueType {
@@ -164,6 +167,7 @@ PhStatus ph_device_command_buffer_destroy(PhDeviceHandle hDevice, PhQueueType ty
 PhStatus ph_device_semaphore_create(PhDeviceHandle hDevice, PhSemaphore *out);
 PhStatus ph_device_semaphore_destroy(PhDeviceHandle hDevice, PhSemaphore sem);
 PhStatus ph_device_queue_submit(PhDeviceHandle handle, PhQueueType type, PhQueueSubmitInfo *submitInfo);
+PhStatus ph_device_wait_idle(PhDeviceHandle hDevice);
 PhStatus ph_device_present_image_get_next(PhDeviceHandle hDevice, PhImage *image);
 PhStatus ph_device_present(PhDeviceHandle hDevice, PhSemaphore *pWaitSemaphores, size_t numSemaphores);
 PhStatus ph_device_buffer_create(PhDeviceHandle hDevice, PhQueueType queueTypeFlags, uint32_t size, PhBufferUsageFlags flags, PhSharingMode sharing, PhBuffer *out, VmaAllocationCreateFlags vmaFlags);
