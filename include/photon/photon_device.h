@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include "GLFW/glfw3.h"
 #include "cglm/types.h"
 #include "photon/photon_status.h"
@@ -30,6 +31,7 @@ typedef struct PhImage {
     VmaAllocation allocation;
     VkFormat      format;
     VkExtent2D    extent;
+    uint32_t      mipLevels;
     VkSemaphore   readySemaphore;
 } PhImage;
 typedef VkSemaphore     PhSemaphore;
@@ -39,6 +41,7 @@ typedef VkImageView     PhImageView;
 typedef struct PhImageCreateInfo {
     uint32_t          width;
     uint32_t          height;
+    uint32_t          mipLevels;   /* 0 is treated as 1 */
     VkFormat          format;
     VkImageUsageFlags usage;
     VkImageTiling     tiling;
@@ -81,6 +84,7 @@ typedef struct PhCapability {
     uint32_t dynamicRendering       : 1;
     uint32_t extendedDynamicState   : 1;
     uint32_t synchronization2       : 1;
+    uint32_t textureCompressionBC   : 1;
     PhExtent2D minimumImageDimensions;
     uint32_t   minPushConstantsSize;
     uint64_t   minimumVRAM;
@@ -131,6 +135,13 @@ typedef struct PhTextureCreateInfo {
     uint32_t height;
     uint32_t elemSize;
 
+    /* Optional, for pre-built mip chains (e.g. KTX2). When levelCount is 0
+     * the data is a single uncompressed level of width * height * elemSize
+     * bytes. Otherwise data holds dataSize bytes, and level i starts at
+     * pLevelOffsets[i], level 0 being the largest. */
+    uint32_t        levelCount;
+    const uint64_t *pLevelOffsets;
+    size_t          dataSize;
 } PhTextureCreateInfo;
 
 typedef struct PhTexture {
@@ -172,6 +183,8 @@ PhStatus ph_device_per_frame_get_at(PhDeviceHandle hDevice, PhPerFrameResourceHa
 PhStatus ph_device_per_frame_unregister(PhDeviceHandle hDevice, PhPerFrameResourceHandle handle);
 PhStatus ph_device_image_create(PhDeviceHandle hDevice, const PhImageCreateInfo *pInfo, PhImage *pOut);
 PhStatus ph_device_image_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t size, PhImage *pImage);
+PhStatus ph_device_image_upload_levels(PhDeviceHandle hDevice, const void *cpuData, uint32_t size, const uint64_t *pLevelOffsets, uint32_t levelCount, PhImage *pImage);
+bool     ph_device_supports_bc(PhDeviceHandle hDevice);
 PhStatus ph_device_image_destroy(PhDeviceHandle hDevice, PhImage *pImage);
 PhStatus ph_device_image_view_create(PhDeviceHandle hDevice, VkImage image, VkFormat format, VkImageAspectFlags aspectMask, PhImageView *pOut);
 PhStatus ph_device_image_view_destroy(PhDeviceHandle hDevice, PhImageView view);

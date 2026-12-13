@@ -103,6 +103,7 @@ static PhStatus _phys_device_meets_requirements(VkPhysicalDevice physDevice, PhC
     _WARN_MISSING(caps.multiDrawIndirect && !features2.features.multiDrawIndirect, "multiDrawIndirect");
     _WARN_MISSING(caps.shaderInt64       && !features2.features.shaderInt64,       "shaderInt64");
     _WARN_MISSING(caps.shaderFloat64     && !features2.features.shaderFloat64,     "shaderFloat64");
+    _WARN_MISSING(caps.textureCompressionBC && !features2.features.textureCompressionBC, "textureCompressionBC");
 
     _WARN_MISSING(caps.bufferDeviceAddress && !vk12.bufferDeviceAddress,           "bufferDeviceAddress");
     _WARN_MISSING(caps.descriptorIndexing  && !vk12.descriptorIndexing,            "descriptorIndexing");
@@ -323,8 +324,10 @@ static PhStatus _initialize_ph_device_info(VkPhysicalDevice physDevice, PhCapabi
             .multiDrawIndirect = caps.multiDrawIndirect,
             .shaderInt64       = caps.shaderInt64,
             .shaderFloat64     = caps.shaderFloat64,
+            .textureCompressionBC = caps.textureCompressionBC,
         },
     };
+    pDeviceInfo->handle->features = features2.features;
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT extendedDynamicStateFeatures = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
         .pNext = &features2,
@@ -1338,12 +1341,14 @@ PhStatus ph_device_image_create(PhDeviceHandle hDevice, const PhImageCreateInfo 
     PH_NULL_CHECK(PH_LOG_ERROR, pOut);
     PH_CHECK_OR_RETURN(PH_LOG_ERROR, pInfo->width > 0 && pInfo->height > 0, PH_ERR_INVALID_ARG);
 
+    uint32_t mipLevels = pInfo->mipLevels ? pInfo->mipLevels : 1;
+
     VkImageCreateInfo imageInfo = {
         .sType       = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType   = VK_IMAGE_TYPE_2D,
         .format      = pInfo->format,
         .extent      = { .width = pInfo->width, .height = pInfo->height, .depth = 1 },
-        .mipLevels   = 1,
+        .mipLevels   = mipLevels,
         .arrayLayers = 1,
         .samples     = VK_SAMPLE_COUNT_1_BIT,
         .tiling      = pInfo->tiling,
@@ -1387,7 +1392,7 @@ PhStatus ph_device_image_create(PhDeviceHandle hDevice, const PhImageCreateInfo 
         .subresourceRange = {
             .aspectMask     = aspect,
             .baseMipLevel   = 0,
-            .levelCount     = 1,
+            .levelCount     = mipLevels,
             .baseArrayLayer = 0,
             .layerCount     = 1,
         },
@@ -1406,22 +1411,47 @@ PhStatus ph_device_image_create(PhDeviceHandle hDevice, const PhImageCreateInfo 
         .allocation  = allocation,
         .format      = pInfo->format,
         .extent      = { .width = pInfo->width, .height = pInfo->height },
+        .mipLevels   = mipLevels,
     };
     return PH_SUCCESS;
 }
 
+bool ph_device_supports_bc(PhDeviceHandle hDevice)
+{
+    return hDevice && hDevice->features.textureCompressionBC;
+}
+
 PhStatus ph_device_image_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t size, PhImage *pImage)
+{
+    const uint64_t offset = 0;
+    return ph_device_image_upload_levels(hDevice, cpuData, size, &offset, 1, pImage);
+}
+
+#define PH_MAX_MIP_LEVELS 32
+
+PhStatus ph_device_image_upload_levels(PhDeviceHandle hDevice, const void *cpuData, uint32_t size,
+                                       const uint64_t *pLevelOffsets, uint32_t levelCount, PhImage *pImage)
 {
     PhStatus        status     = PH_SUCCESS;
     VkCommandBuffer cmd        = VK_NULL_HANDLE;
     VkFence         fence      = VK_NULL_HANDLE;
     uint32_t        startChunk = 0;
     uint32_t        idx        = 0;
+    bool            reserved   = false;
 
     PH_NULL_CHECK(PH_LOG_ERROR, cpuData);
     PH_NULL_CHECK(PH_LOG_ERROR, pImage);
+    PH_NULL_CHECK(PH_LOG_ERROR, pLevelOffsets);
     PH_CHECK_OR_RETURN(PH_LOG_ERROR, size > 0, PH_ERR_INVALID_ARG);
+    PH_CHECK_OR_RETURN(PH_LOG_ERROR, levelCount > 0 && levelCount <= PH_MAX_MIP_LEVELS, PH_ERR_INVALID_ARG);
+    PH_CHECK_OR_RETURN(PH_LOG_ERROR, levelCount <= (pImage->mipLevels ? pImage->mipLevels : 1), PH_ERR_INVALID_ARG);
     PH_CHECK_OR_RETURN(PH_LOG_ERROR, hDevice->stagingBuffer.hostPtr != NULL, PH_ERR_INVALID_STATE);
+    for (uint32_t i = 0; i < levelCount; i++)
+    {
+        /* vkCmdCopyBufferToImage needs 4-byte aligned offsets (and block-size
+         * aligned for compressed formats, which KTX2 already guarantees). */
+        PH_CHECK_OR_RETURN(PH_LOG_ERROR, pLevelOffsets[i] < size && (pLevelOffsets[i] % 4) == 0, PH_ERR_INVALID_ARG);
+    }
 
     uint32_t numChunks   = (size + PH_ALLOCATION_GRANULARITY - 1) / PH_ALLOCATION_GRANULARITY;
     size_t   totalChunks = StagingBufferFreeBitVec_len(&hDevice->stagingBufferAllocations);
@@ -1442,6 +1472,7 @@ PhStatus ph_device_image_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t 
     PH_CHECK_GOTO(PH_LOG_ERROR, startChunk + numChunks <= totalChunks, PH_ERR_OUT_OF_MEMORY, status, exit);
 
     StagingBufferFreeBitVec_set_range(&hDevice->stagingBufferAllocations, startChunk, numChunks);
+    reserved = true;
     memcpy((uint8_t *)hDevice->stagingBuffer.hostPtr + (size_t)startChunk * PH_ALLOCATION_GRANULARITY,
            cpuData, size);
     vmaFlushAllocation(hDevice->allocator, hDevice->stagingBuffer.allocation,
@@ -1469,7 +1500,7 @@ PhStatus ph_device_image_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t 
         .subresourceRange    = {
             .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
             .baseMipLevel   = 0,
-            .levelCount     = 1,
+            .levelCount     = VK_REMAINING_MIP_LEVELS,
             .baseArrayLayer = 0,
             .layerCount     = 1,
         },
@@ -1479,21 +1510,27 @@ PhStatus ph_device_image_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t 
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 0, NULL, 0, NULL, 1, &toTransferDst);
 
-    VkBufferImageCopy region = {
-        .bufferOffset      = (VkDeviceSize)startChunk * PH_ALLOCATION_GRANULARITY,
-        .bufferRowLength   = 0,
-        .bufferImageHeight = 0,
-        .imageSubresource  = {
-            .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-            .mipLevel       = 0,
-            .baseArrayLayer = 0,
-            .layerCount     = 1,
-        },
-        .imageOffset = { 0, 0, 0 },
-        .imageExtent = { pImage->extent.width, pImage->extent.height, 1 },
-    };
+    VkBufferImageCopy regions[PH_MAX_MIP_LEVELS];
+    for (uint32_t level = 0; level < levelCount; level++)
+    {
+        uint32_t w = pImage->extent.width  >> level;
+        uint32_t h = pImage->extent.height >> level;
+        regions[level] = (VkBufferImageCopy){
+            .bufferOffset      = (VkDeviceSize)startChunk * PH_ALLOCATION_GRANULARITY + pLevelOffsets[level],
+            .bufferRowLength   = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource  = {
+                .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel       = level,
+                .baseArrayLayer = 0,
+                .layerCount     = 1,
+            },
+            .imageOffset = { 0, 0, 0 },
+            .imageExtent = { w ? w : 1, h ? h : 1, 1 },
+        };
+    }
     vkCmdCopyBufferToImage(cmd, hDevice->stagingBuffer.buffer, pImage->image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levelCount, regions);
 
     VkImageMemoryBarrier toShaderRead = {
         .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1507,7 +1544,7 @@ PhStatus ph_device_image_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t 
         .subresourceRange    = {
             .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
             .baseMipLevel   = 0,
-            .levelCount     = 1,
+            .levelCount     = VK_REMAINING_MIP_LEVELS,
             .baseArrayLayer = 0,
             .layerCount     = 1,
         },
@@ -1548,7 +1585,7 @@ PhStatus ph_device_image_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t 
 exit:
     if (fence != VK_NULL_HANDLE) vkDestroyFence(hDevice->device, fence, NULL);
     if (cmd   != VK_NULL_HANDLE) ph_device_command_buffer_destroy(hDevice, PH_QUEUE_TYPE_GRAPHICS_BIT, 1, &cmd);
-    StagingBufferFreeBitVec_unset_range(&hDevice->stagingBufferAllocations, startChunk, numChunks);
+    if (reserved) StagingBufferFreeBitVec_unset_range(&hDevice->stagingBufferAllocations, startChunk, numChunks);
     return status;
 }
 
@@ -1624,7 +1661,7 @@ PhStatus ph_device_sampler_create(PhDeviceHandle hDevice, const PhSamplerCreateI
         .compareEnable    = VK_FALSE,
         .compareOp        = VK_COMPARE_OP_ALWAYS,
         .minLod           = 0.0f,
-        .maxLod           = 0.0f,
+        .maxLod           = VK_LOD_CLAMP_NONE,
         .borderColor      = VK_BORDER_COLOR_INT_OPAQUE_BLACK,
         .unnormalizedCoordinates = VK_FALSE,
     };
@@ -1813,6 +1850,7 @@ PhStatus ph_device_texture_create(PhDeviceHandle hDevice, PhTextureCreateInfo *p
         .format = pCreateInfo->format,
         .width = pCreateInfo->width,
         .height = pCreateInfo->height,
+        .mipLevels = pCreateInfo->levelCount ? pCreateInfo->levelCount : 1,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
     };
@@ -1828,7 +1866,16 @@ PhStatus ph_device_texture_create(PhDeviceHandle hDevice, PhTextureCreateInfo *p
 
     PH_CHECK(PH_LOG_ERROR, ph_device_image_create(hDevice, &imageCreateInfo, &pOut->image));
     PH_CHECK(PH_LOG_ERROR, ph_device_sampler_create(hDevice, &samplerInfo, &pOut->imageSampler));
-    PH_CHECK(PH_LOG_ERROR, ph_device_image_upload(hDevice, pCreateInfo->data, pCreateInfo->width * pCreateInfo->height * pCreateInfo->elemSize, &pOut->image));
+    if (pCreateInfo->levelCount > 0)
+    {
+        PH_CHECK_OR_RETURN(PH_LOG_ERROR, pCreateInfo->dataSize <= UINT32_MAX, PH_ERR_INVALID_ARG);
+        PH_CHECK(PH_LOG_ERROR, ph_device_image_upload_levels(hDevice, pCreateInfo->data, (uint32_t)pCreateInfo->dataSize,
+                                                             pCreateInfo->pLevelOffsets, pCreateInfo->levelCount, &pOut->image));
+    }
+    else
+    {
+        PH_CHECK(PH_LOG_ERROR, ph_device_image_upload(hDevice, pCreateInfo->data, pCreateInfo->width * pCreateInfo->height * pCreateInfo->elemSize, &pOut->image));
+    }
 
     return PH_SUCCESS;
 }

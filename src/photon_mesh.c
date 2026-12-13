@@ -18,6 +18,7 @@
 #include <pthread.h>
 #endif
 #include <vulkan/vulkan_core.h>
+#include "photon_ktx2.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -71,14 +72,15 @@ typedef struct MmapImage
     size_t  size;
 } MmapImage;
 
-static MmapImage mmapPngImage(const char *path)
+static MmapImage mmapFile(const char *path, bool quietIfMissing)
 {
     MmapImage result = { .data = NULL, .size = 0 };
 
     int fd = open(path, O_RDONLY);
     if (fd < 0)
     {
-        PH_LOG_WARN("Failed to open texture file: %s", path);
+        if (!quietIfMissing)
+            PH_LOG_WARN("Failed to open texture file: %s", path);
         return result;
     }
 
@@ -116,12 +118,76 @@ typedef struct TextureLoadParams
 } TextureLoadParams;
 FDN_VEC_DEFINE(TextureLoadParams, TextureLoadParamVec);
 
-static void _texture_data_load(void *data)
+static void _texture_store(TextureLoadParams *params, const PhTextureCreateInfo *pTexInfo)
 {
-    TextureLoadParams *params = (TextureLoadParams *)data;
+    PhTexture texture = { 0 };
+    pthread_mutex_lock(params->texVecMutex);
+    PhStatus texStatus = ph_device_texture_create(params->hDevice, (PhTextureCreateInfo *)pTexInfo, &texture);
+    if (texStatus == PH_SUCCESS)
+    {
+        params->material->textureHandles[params->textureType] = params->material->textures.len;
+        MatTexVec_push(&params->material->textures, texture);
+    }
+    pthread_mutex_unlock(params->texVecMutex);
+}
+
+/* "dir/foo.png" -> "dir/foo.ktx2" */
+static bool _ktx2_path_for(const char *path, char *out, size_t outSize)
+{
+    const char *dot   = strrchr(path, '.');
+    const char *slash = strrchr(path, '/');
+    if (!dot || (slash && dot < slash))
+        return false;
+    int n = snprintf(out, outSize, "%.*s.ktx2", (int)(dot - path), path);
+    return n > 0 && (size_t)n < outSize;
+}
+
+static bool _texture_load_ktx2(TextureLoadParams *params)
+{
+    char ktxPath[sizeof(params->path) + 8];
+    if (!_ktx2_path_for(params->path, ktxPath, sizeof(ktxPath)))
+        return false;
+
+    MmapImage file = mmapFile(ktxPath, true);
+    if (!file.data)
+        return false;
+
+    bool        ok    = false;
+    const char *error = NULL;
+    PhKtx2Image image;
+    if (!ph_ktx2_parse(file.data, file.size, &image, &error))
+    {
+        PH_LOG_WARN("Can't use %s: %s", ktxPath, error);
+    }
+    else if ((image.format == VK_FORMAT_BC7_SRGB_BLOCK || image.format == VK_FORMAT_BC7_UNORM_BLOCK) &&
+             !ph_device_supports_bc(params->hDevice))
+    {
+        PH_LOG_WARN("Can't use %s: the device has no BC texture support", ktxPath);
+    }
+    else
+    {
+        PhTextureCreateInfo texInfo = {
+            .format        = image.format,
+            .data          = (void *)image.data,
+            .width         = image.width,
+            .height        = image.height,
+            .levelCount    = image.levelCount,
+            .pLevelOffsets = image.levelOffsets,
+            .dataSize      = image.dataSize,
+        };
+        _texture_store(params, &texInfo);
+        ok = true;
+    }
+
+    munmap(file.data, file.size);
+    return ok;
+}
+
+static void _texture_load_png(TextureLoadParams *params)
+{
     int w, h, channels;
 
-    MmapImage img = mmapPngImage(params->path);
+    MmapImage img = mmapFile(params->path, false);
     if (!img.data)
     {
         PH_LOG_WARN("Failed to load texture: %s", params->path);
@@ -131,33 +197,29 @@ static void _texture_data_load(void *data)
     stbi_uc *pixels = stbi_load_from_memory(img.data, (int)img.size, &w, &h, &channels, 4);
     munmap(img.data, img.size);
 
-    // stbi_uc *pixels = stbi_load(params->path, &w, &h, &channels, 4);
-
-    if (pixels)
-    {
-        PhTextureCreateInfo texInfo = {
-            .format   = VK_FORMAT_R8G8B8A8_SRGB,
-            .data     = pixels,
-            .width    = (uint32_t)w,
-            .height   = (uint32_t)h,
-            .elemSize = 4,
-        };
-        PhTexture texture = { 0 };
-        pthread_mutex_lock(params->texVecMutex);
-        PhStatus texStatus = ph_device_texture_create(params->hDevice, &texInfo, &texture);
-        stbi_image_free(pixels);
-
-        if (texStatus == PH_SUCCESS)
-        {
-            params->material->textureHandles[params->textureType] = params->material->textures.len;
-            MatTexVec_push(&params->material->textures, texture);
-        }
-        pthread_mutex_unlock(params->texVecMutex);
-    }
-    else
+    if (!pixels)
     {
         PH_LOG_WARN("Failed to decode texture: %s", params->path);
+        return;
     }
+
+    PhTextureCreateInfo texInfo = {
+        .format   = VK_FORMAT_R8G8B8A8_SRGB,
+        .data     = pixels,
+        .width    = (uint32_t)w,
+        .height   = (uint32_t)h,
+        .elemSize = 4,
+    };
+    _texture_store(params, &texInfo);
+    stbi_image_free(pixels);
+}
+
+static void _texture_data_load(void *data)
+{
+    TextureLoadParams *params = (TextureLoadParams *)data;
+
+    if (!_texture_load_ktx2(params))
+        _texture_load_png(params);
 }
 
 PhStatus ph_mesh_create_from_file(PhDeviceHandle hDevice, const char *path, PhMesh *out)
