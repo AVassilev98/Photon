@@ -92,7 +92,16 @@ FetchContent_Declare(
     GIT_TAG        v3.2.1
     GIT_SHALLOW    TRUE
 )
-FetchContent_MakeAvailable(spirv_reflect assimp vma)
+# Mesh simplification (LODs) and spatial sorting, used when baking meshes.
+FetchContent_Declare(
+    meshoptimizer
+    GIT_REPOSITORY https://github.com/zeux/meshoptimizer.git
+    GIT_TAG        v0.22
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(spirv_reflect assimp vma meshoptimizer)
+# Optimised even in debug builds: the mesh bake runs it over millions of triangles.
+target_compile_options(meshoptimizer PRIVATE -O2)
 
 if(NOT SLANGC)
     set(SLANG_VERSION "2026.5.1")
@@ -159,6 +168,7 @@ target_link_libraries(photon
         cglm
         spirv-reflect-static
         GPUOpen::VulkanMemoryAllocator
+        meshoptimizer
         $<$<CXX_COMPILER_ID:AppleClang,Clang>:c++>
         $<$<CXX_COMPILER_ID:GNU>:stdc++>
 )

@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PH_MESH_FILE_VERSION 4
+#define PH_MESH_FILE_VERSION 5
 #define PH_MESH_FILE_NO_STRING UINT32_MAX
 
 typedef struct PhMeshFileHeader {
@@ -30,13 +30,20 @@ typedef struct PhMeshFileHeader {
     uint32_t reserved;
 } PhMeshFileHeader;
 
-typedef struct PhMeshFileSubMesh {
+typedef struct PhMeshFileLod {
     uint32_t indexOffset;
     uint32_t indexCount;
-    uint32_t materialIndex;
+    float    error;         /* world units */
     uint32_t reserved;
-    float    boundsMin[3];
-    float    boundsMax[3];
+} PhMeshFileLod;
+
+/* A spatially compact chunk of one material's triangles, with its LODs. */
+typedef struct PhMeshFileSubMesh {
+    uint32_t      materialIndex;
+    uint32_t      lodCount;
+    float         boundsMin[3];
+    float         boundsMax[3];
+    PhMeshFileLod lods[PH_MESH_MAX_LODS];
 } PhMeshFileSubMesh;
 
 typedef struct PhMeshFileMaterial {

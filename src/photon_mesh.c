@@ -351,13 +351,21 @@ static PhStatus _mesh_create_from_view(PhDeviceHandle hDevice, const PhMeshFileV
     for (uint32_t s = 0; s < h->subMeshCount; s++)
     {
         const PhMeshFileSubMesh *sub = &view->subMeshes[s];
-        PhSubMeshVec_push(&out->subMeshes, (PhSubMesh){
-            .numIndices     = sub->indexCount,
-            .indicesHandle  = sub->indexOffset,
+        PhSubMesh dst = {
+            .numIndices     = sub->lods[0].indexCount,
+            .indicesHandle  = sub->lods[0].indexOffset,
             .materialHandle = sub->materialIndex,
+            .lodCount       = sub->lodCount,
             .boundsMin      = { sub->boundsMin[0], sub->boundsMin[1], sub->boundsMin[2] },
             .boundsMax      = { sub->boundsMax[0], sub->boundsMax[1], sub->boundsMax[2] },
-        });
+        };
+        for (uint32_t l = 0; l < sub->lodCount; l++)
+            dst.lods[l] = (PhSubMeshLod){
+                .indexOffset = sub->lods[l].indexOffset,
+                .indexCount  = sub->lods[l].indexCount,
+                .error       = sub->lods[l].error,
+            };
+        PhSubMeshVec_push(&out->subMeshes, dst);
     }
 
     PhLightVec_init(&out->lights);

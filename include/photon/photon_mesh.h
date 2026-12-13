@@ -41,10 +41,20 @@ typedef struct PhMaterial {
 } PhMaterial;
 FDN_VEC_DEFINE(PhMaterial, MaterialVec)
 
+#define PH_MESH_MAX_LODS 4
+
+typedef struct PhSubMeshLod {
+    uint32_t indexOffset;
+    uint32_t indexCount;
+    float error;            /* world units the geometry deviates from LOD 0 */
+} PhSubMeshLod;
+
 typedef struct PhSubMesh {
-    size_t numIndices;
-    uint32_t indicesHandle;
+    size_t numIndices;      /* LOD 0 */
+    uint32_t indicesHandle; /* LOD 0 */
     uint32_t materialHandle;
+    uint32_t lodCount;
+    PhSubMeshLod lods[PH_MESH_MAX_LODS];
     vec3 boundsMin;
     vec3 boundsMax;
 } PhSubMesh;

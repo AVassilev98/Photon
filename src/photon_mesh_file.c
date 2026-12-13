@@ -6,6 +6,7 @@
 #include <assimp/material.h>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
+#include <meshoptimizer.h>
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
@@ -111,8 +112,13 @@ bool ph_mesh_file_validate(const void *data, size_t size, PhMeshFileView *pView,
     for (uint32_t s = 0; s < h->subMeshCount; s++)
     {
         const PhMeshFileSubMesh *sub = &view.subMeshes[s];
-        if (sub->indexOffset > h->indexCount || sub->indexCount > h->indexCount - sub->indexOffset)
-            FAIL("submesh index range out of bounds");
+        if (sub->lodCount == 0 || sub->lodCount > PH_MESH_MAX_LODS)
+            FAIL("submesh LOD count out of range");
+        for (uint32_t l = 0; l < sub->lodCount; l++)
+            if (sub->lods[l].indexOffset > h->indexCount ||
+                sub->lods[l].indexCount > h->indexCount - sub->lods[l].indexOffset ||
+                sub->lods[l].indexCount % 3 != 0 || !isfinite(sub->lods[l].error))
+                FAIL("submesh LOD index range out of bounds");
         if (sub->materialIndex >= h->materialCount)
             FAIL("submesh material out of range");
     }
@@ -175,6 +181,229 @@ static uint32_t _string_add(StringBlock *b, const char *s)
     return (uint32_t)(b->len - n);
 }
 
+/* ---- Geometry: spatial chunks with LODs ---------------------------------- */
+
+/* Triangles per chunk: small enough to cull usefully, large enough that the draw count stays low. */
+#define PH_MESH_CHUNK_TRIANGLES 8192
+/* Simplification error budget, relative to the source mesh's extent. Generous: the renderer
+ * picks a LOD by its recorded error, so a coarse LOD is only used where it can't be seen. */
+#define PH_MESH_LOD_MAX_ERROR 0.1f
+
+typedef struct Geometry {
+    PhVertex          *vertices;
+    uint32_t           vertexCount;
+    uint32_t          *indices;
+    size_t             indexCount;
+    size_t             indexCap;
+    PhMeshFileSubMesh *chunks;
+    size_t             chunkCount;
+    size_t             chunkCap;
+} Geometry;
+
+static void _geometry_free(Geometry *g)
+{
+    free(g->vertices);
+    free(g->indices);
+    free(g->chunks);
+}
+
+static bool _grow(void **data, size_t *cap, size_t need, size_t elemSize)
+{
+    if (need <= *cap)
+        return true;
+    size_t c = *cap ? *cap : 1024;
+    while (c < need)
+        c *= 2;
+    void *p = realloc(*data, c * elemSize);
+    if (!p)
+        return false;
+    *data = p;
+    *cap  = c;
+    return true;
+}
+
+static bool _chunk_append_lod(Geometry *g, PhMeshFileSubMesh *chunk, const uint32_t *local, size_t count,
+                              uint32_t base, float error)
+{
+    if (!_grow((void **)&g->indices, &g->indexCap, g->indexCount + count, sizeof(uint32_t)))
+        return false;
+    chunk->lods[chunk->lodCount++] = (PhMeshFileLod){
+        .indexOffset = (uint32_t)g->indexCount,
+        .indexCount  = (uint32_t)count,
+        .error       = error,
+    };
+    for (size_t i = 0; i < count; i++)
+        g->indices[g->indexCount++] = base + local[i];
+    return true;
+}
+
+/* tri holds count indices local to the source mesh, whose vertices start at base. Chunk
+ * borders are locked while simplifying so neighbouring chunks at different LODs still meet. */
+static bool _chunk_add(Geometry *g, const uint32_t *tri, size_t count, uint32_t base, uint32_t vertexCount,
+                       uint32_t material, float scale, uint32_t *scratch)
+{
+    if (!_grow((void **)&g->chunks, &g->chunkCap, g->chunkCount + 1, sizeof(*g->chunks)))
+        return false;
+    PhMeshFileSubMesh *chunk = &g->chunks[g->chunkCount++];
+    memset(chunk, 0, sizeof(*chunk));
+    chunk->materialIndex = material;
+
+    const PhVertex *verts = g->vertices + base;
+    for (int c = 0; c < 3; c++)
+    {
+        chunk->boundsMin[c] = FLT_MAX;
+        chunk->boundsMax[c] = -FLT_MAX;
+    }
+    for (size_t i = 0; i < count; i++)
+        for (int c = 0; c < 3; c++)
+        {
+            chunk->boundsMin[c] = fminf(chunk->boundsMin[c], verts[tri[i]].position[c]);
+            chunk->boundsMax[c] = fmaxf(chunk->boundsMax[c], verts[tri[i]].position[c]);
+        }
+
+    meshopt_optimizeVertexCache(scratch, tri, count, vertexCount);
+    if (!_chunk_append_lod(g, chunk, scratch, count, base, 0.0f))
+        return false;
+
+    float  error     = 0.0f;
+    size_t prevCount = count;
+    while (chunk->lodCount < PH_MESH_MAX_LODS)
+    {
+        size_t target = prevCount / 6 * 3;
+        if (target < 3)
+            break;
+        float  lodError = 0.0f;
+        size_t n        = meshopt_simplify(scratch, tri, count, verts[0].position, vertexCount, sizeof(PhVertex),
+                                           target, PH_MESH_LOD_MAX_ERROR, meshopt_SimplifyLockBorder, &lodError);
+        /* Stop once simplification stalls: the border or the error budget allows no more. */
+        if (n == 0 || n > prevCount * 3 / 4)
+            break;
+        meshopt_optimizeVertexCache(scratch, scratch, n, vertexCount);
+        error = fmaxf(error, lodError * scale);
+        if (!_chunk_append_lod(g, chunk, scratch, n, base, error))
+            return false;
+        prevCount = n;
+    }
+    return true;
+}
+
+static PhStatus _geometry_build(const struct aiScene *scene, const char *srcPath, Geometry *g)
+{
+    uint64_t vertexCount = 0;
+    uint64_t triCount    = 0;
+    for (unsigned m = 0; m < scene->mNumMeshes; m++)
+    {
+        vertexCount += scene->mMeshes[m]->mNumVertices;
+        for (unsigned f = 0; f < scene->mMeshes[m]->mNumFaces; f++)
+            triCount += scene->mMeshes[m]->mFaces[f].mNumIndices == 3;
+    }
+    if (vertexCount == 0 || triCount == 0 || vertexCount > UINT32_MAX || triCount * 3 > UINT32_MAX)
+    {
+        PH_LOG_ERROR("%s: unsupported mesh size (%llu vertices, %llu triangles)", srcPath,
+                     (unsigned long long)vertexCount, (unsigned long long)triCount);
+        return PH_ERR_INVALID_ARG;
+    }
+    PH_LOG_INFO("Imported %s: %u meshes, %llu vertices, %llu triangles, %u materials", srcPath,
+                scene->mNumMeshes, (unsigned long long)vertexCount, (unsigned long long)triCount,
+                scene->mNumMaterials);
+
+    g->vertexCount = (uint32_t)vertexCount;
+    g->vertices    = calloc(vertexCount, sizeof(PhVertex));
+    uint32_t *scratch = malloc(PH_MESH_CHUNK_TRIANGLES * 3 * sizeof(uint32_t));
+    if (!g->vertices || !scratch || !_grow((void **)&g->indices, &g->indexCap, triCount * 3 * 2, sizeof(uint32_t)))
+    {
+        free(scratch);
+        return PH_ERR_OUT_OF_MEMORY;
+    }
+
+    uint32_t vertOff = 0;
+    for (unsigned m = 0; m < scene->mNumMeshes; m++)
+    {
+        const struct aiMesh *aimesh = scene->mMeshes[m];
+
+        /* Unset normals and UVs stay zero from calloc. */
+        for (unsigned v = 0; v < aimesh->mNumVertices; v++)
+        {
+            PhVertex *dst = &g->vertices[vertOff + v];
+            dst->position[0] = aimesh->mVertices[v].x;
+            dst->position[1] = aimesh->mVertices[v].y;
+            dst->position[2] = aimesh->mVertices[v].z;
+            if (aimesh->mNormals)
+            {
+                dst->normal[0] = aimesh->mNormals[v].x;
+                dst->normal[1] = aimesh->mNormals[v].y;
+                dst->normal[2] = aimesh->mNormals[v].z;
+            }
+            if (aimesh->mTextureCoords[0])
+            {
+                dst->texCoord[0] = aimesh->mTextureCoords[0][v].x;
+                dst->texCoord[1] = aimesh->mTextureCoords[0][v].y;
+            }
+            _tangent_write(aimesh, v, dst->normal, dst->tangent);
+        }
+
+        /* Triangles only: Triangulate leaves points and lines as they are. */
+        size_t meshIndexCount = 0;
+        for (unsigned f = 0; f < aimesh->mNumFaces; f++)
+            meshIndexCount += aimesh->mFaces[f].mNumIndices == 3 ? 3 : 0;
+        if (meshIndexCount == 0)
+        {
+            vertOff += aimesh->mNumVertices;
+            continue;
+        }
+
+        uint32_t *local  = malloc(meshIndexCount * sizeof(uint32_t));
+        uint32_t *sorted = malloc(meshIndexCount * sizeof(uint32_t));
+        if (!local || !sorted)
+        {
+            free(local);
+            free(sorted);
+            free(scratch);
+            return PH_ERR_OUT_OF_MEMORY;
+        }
+        size_t n = 0;
+        for (unsigned f = 0; f < aimesh->mNumFaces; f++)
+            if (aimesh->mFaces[f].mNumIndices == 3)
+                for (unsigned i = 0; i < 3; i++)
+                    local[n++] = aimesh->mFaces[f].mIndices[i];
+
+        /* Spatial order makes each consecutive run of triangles a compact chunk. */
+        const float *positions = g->vertices[vertOff].position;
+        meshopt_spatialSortTriangles(sorted, local, meshIndexCount, positions, aimesh->mNumVertices, sizeof(PhVertex));
+        float scale = meshopt_simplifyScale(positions, aimesh->mNumVertices, sizeof(PhVertex));
+
+        bool ok = true;
+        for (size_t start = 0; start < meshIndexCount && ok; start += PH_MESH_CHUNK_TRIANGLES * 3)
+        {
+            size_t count = meshIndexCount - start;
+            if (count > PH_MESH_CHUNK_TRIANGLES * 3)
+                count = PH_MESH_CHUNK_TRIANGLES * 3;
+            ok = _chunk_add(g, sorted + start, count, vertOff, aimesh->mNumVertices, aimesh->mMaterialIndex, scale,
+                            scratch);
+        }
+        free(local);
+        free(sorted);
+        if (!ok)
+        {
+            free(scratch);
+            return PH_ERR_OUT_OF_MEMORY;
+        }
+        vertOff += aimesh->mNumVertices;
+    }
+    free(scratch);
+
+    if (g->indexCount > UINT32_MAX || g->chunkCount > UINT32_MAX)
+    {
+        PH_LOG_ERROR("%s: too many indices with LODs (%zu)", srcPath, g->indexCount);
+        return PH_ERR_INVALID_ARG;
+    }
+
+    size_t lodIndices = g->indexCount - triCount * 3;
+    PH_LOG_INFO("Baked %s: %zu chunks, LODs add %zu indices (%.0f%%)", srcPath, g->chunkCount, lodIndices,
+                100.0 * (double)lodIndices / (double)(triCount * 3));
+    return PH_SUCCESS;
+}
+
 /* Builds the file from a post-processed scene. lightNames holds each light's name from
  * before post-processing, as PreTransformVertices renames lights to light_<index>. */
 static PhStatus _mesh_file_build_scene(const struct aiScene *scene, const struct aiString *lightNames,
@@ -186,31 +415,20 @@ static PhStatus _mesh_file_build_scene(const struct aiScene *scene, const struct
         return PH_ERR_INVALID_ARG;
     }
 
-    uint64_t vertexCount = 0;
-    uint64_t indexCount  = 0;
-    for (unsigned m = 0; m < scene->mNumMeshes; m++)
+    Geometry geo    = { 0 };
+    PhStatus status = _geometry_build(scene, srcPath, &geo);
+    if (status != PH_SUCCESS)
     {
-        const struct aiMesh *aimesh = scene->mMeshes[m];
-        vertexCount += aimesh->mNumVertices;
-        for (unsigned f = 0; f < aimesh->mNumFaces; f++)
-            indexCount += aimesh->mFaces[f].mNumIndices;
+        _geometry_free(&geo);
+        return status;
     }
-    if (vertexCount == 0 || indexCount == 0 || vertexCount > UINT32_MAX || indexCount > UINT32_MAX)
-    {
-        PH_LOG_ERROR("%s: unsupported mesh size (%llu vertices, %llu indices)", srcPath,
-                     (unsigned long long)vertexCount, (unsigned long long)indexCount);
-        return PH_ERR_INVALID_ARG;
-    }
-
-    PH_LOG_INFO("Imported %s: %u meshes, %llu vertices, %llu indices, %u materials", srcPath,
-                scene->mNumMeshes, (unsigned long long)vertexCount, (unsigned long long)indexCount,
-                scene->mNumMaterials);
 
     /* Strings first: their total size decides the file size. */
     StringBlock strings = { 0 };
     PhMeshFileMaterial *materials = calloc(scene->mNumMaterials ? scene->mNumMaterials : 1, sizeof(*materials));
     if (!materials)
     {
+        _geometry_free(&geo);
         return PH_ERR_OUT_OF_MEMORY;
     }
     bool stringsOk = true;
@@ -299,6 +517,7 @@ static PhStatus _mesh_file_build_scene(const struct aiScene *scene, const struct
         free(lights);
         free(materials);
         free(strings.data);
+        _geometry_free(&geo);
         return PH_ERR_OUT_OF_MEMORY;
     }
 
@@ -307,17 +526,17 @@ static PhStatus _mesh_file_build_scene(const struct aiScene *scene, const struct
         .headerSize       = sizeof(PhMeshFileHeader),
         .vertexStride     = sizeof(PhVertex),
         .textureTypeCount = AI_TEXTURE_TYPE_MAX,
-        .vertexCount      = (uint32_t)vertexCount,
-        .indexCount       = (uint32_t)indexCount,
-        .subMeshCount     = scene->mNumMeshes,
+        .vertexCount      = geo.vertexCount,
+        .indexCount       = (uint32_t)geo.indexCount,
+        .subMeshCount     = (uint32_t)geo.chunkCount,
         .materialCount    = scene->mNumMaterials,
         .lightCount       = lightCount,
         .stringsSize      = strings.len,
     };
     memcpy(h.magic, k_magic, sizeof(k_magic));
     h.verticesOffset  = _align16(sizeof(h));
-    h.indicesOffset   = _align16(h.verticesOffset  + vertexCount * sizeof(PhVertex));
-    h.subMeshesOffset = _align16(h.indicesOffset   + indexCount * sizeof(uint32_t));
+    h.indicesOffset   = _align16(h.verticesOffset  + (uint64_t)h.vertexCount * sizeof(PhVertex));
+    h.subMeshesOffset = _align16(h.indicesOffset   + (uint64_t)h.indexCount * sizeof(uint32_t));
     h.materialsOffset = _align16(h.subMeshesOffset + (uint64_t)h.subMeshCount * sizeof(PhMeshFileSubMesh));
     h.lightsOffset    = _align16(h.materialsOffset + (uint64_t)h.materialCount * sizeof(PhMeshFileMaterial));
     h.stringsOffset   = _align16(h.lightsOffset    + (uint64_t)h.lightCount * sizeof(PhMeshFileLight));
@@ -329,6 +548,7 @@ static PhStatus _mesh_file_build_scene(const struct aiScene *scene, const struct
         free(lights);
         free(materials);
         free(strings.data);
+        _geometry_free(&geo);
         return PH_ERR_OUT_OF_MEMORY;
     }
 
@@ -341,59 +561,10 @@ static PhStatus _mesh_file_build_scene(const struct aiScene *scene, const struct
     free(materials);
     free(strings.data);
 
-    PhVertex          *vertices  = (PhVertex *)(data + h.verticesOffset);
-    uint32_t          *indices   = (uint32_t *)(data + h.indicesOffset);
-    PhMeshFileSubMesh *subMeshes = (PhMeshFileSubMesh *)(data + h.subMeshesOffset);
-
-    uint32_t vertOff = 0;
-    uint32_t idxOff  = 0;
-    for (unsigned m = 0; m < scene->mNumMeshes; m++)
-    {
-        const struct aiMesh *aimesh = scene->mMeshes[m];
-        subMeshes[m].indexOffset   = idxOff;
-        subMeshes[m].materialIndex = aimesh->mMaterialIndex;
-        for (int c = 0; c < 3; c++)
-        {
-            subMeshes[m].boundsMin[c] = aimesh->mNumVertices ? FLT_MAX : 0.0f;
-            subMeshes[m].boundsMax[c] = aimesh->mNumVertices ? -FLT_MAX : 0.0f;
-        }
-
-        /* Unset normals and UVs stay zero from calloc. */
-        for (unsigned v = 0; v < aimesh->mNumVertices; v++)
-        {
-            PhVertex *dst = &vertices[vertOff + v];
-            dst->position[0] = aimesh->mVertices[v].x;
-            dst->position[1] = aimesh->mVertices[v].y;
-            dst->position[2] = aimesh->mVertices[v].z;
-            for (int c = 0; c < 3; c++)
-            {
-                subMeshes[m].boundsMin[c] = fminf(subMeshes[m].boundsMin[c], dst->position[c]);
-                subMeshes[m].boundsMax[c] = fmaxf(subMeshes[m].boundsMax[c], dst->position[c]);
-            }
-            if (aimesh->mNormals)
-            {
-                dst->normal[0] = aimesh->mNormals[v].x;
-                dst->normal[1] = aimesh->mNormals[v].y;
-                dst->normal[2] = aimesh->mNormals[v].z;
-            }
-            if (aimesh->mTextureCoords[0])
-            {
-                dst->texCoord[0] = aimesh->mTextureCoords[0][v].x;
-                dst->texCoord[1] = aimesh->mTextureCoords[0][v].y;
-            }
-            _tangent_write(aimesh, v, dst->normal, dst->tangent);
-        }
-
-        for (unsigned f = 0; f < aimesh->mNumFaces; f++)
-        {
-            const struct aiFace *face = &aimesh->mFaces[f];
-            for (unsigned i = 0; i < face->mNumIndices; i++)
-                indices[idxOff++] = vertOff + face->mIndices[i];
-        }
-        subMeshes[m].indexCount = idxOff - subMeshes[m].indexOffset;
-        vertOff += aimesh->mNumVertices;
-    }
-
+    memcpy(data + h.verticesOffset, geo.vertices, (size_t)h.vertexCount * sizeof(PhVertex));
+    memcpy(data + h.indicesOffset, geo.indices, (size_t)h.indexCount * sizeof(uint32_t));
+    memcpy(data + h.subMeshesOffset, geo.chunks, (size_t)h.subMeshCount * sizeof(PhMeshFileSubMesh));
+    _geometry_free(&geo);
 
     *ppData = data;
     *pSize  = (size_t)size;
