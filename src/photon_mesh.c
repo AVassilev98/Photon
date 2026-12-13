@@ -19,6 +19,7 @@
 #endif
 #include <vulkan/vulkan_core.h>
 #include "photon_ktx2.h"
+#include "photon_mesh_file.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -131,21 +132,20 @@ static void _texture_store(TextureLoadParams *params, const PhTextureCreateInfo 
     pthread_mutex_unlock(params->texVecMutex);
 }
 
-/* "dir/foo.png" -> "dir/foo.ktx2" */
-static bool _ktx2_path_for(const char *path, char *out, size_t outSize)
+static bool _sibling_path(const char *path, const char *ext, char *out, size_t outSize)
 {
     const char *dot   = strrchr(path, '.');
     const char *slash = strrchr(path, '/');
     if (!dot || (slash && dot < slash))
         return false;
-    int n = snprintf(out, outSize, "%.*s.ktx2", (int)(dot - path), path);
+    int n = snprintf(out, outSize, "%.*s%s", (int)(dot - path), path, ext);
     return n > 0 && (size_t)n < outSize;
 }
 
 static bool _texture_load_ktx2(TextureLoadParams *params)
 {
     char ktxPath[sizeof(params->path) + 8];
-    if (!_ktx2_path_for(params->path, ktxPath, sizeof(ktxPath)))
+    if (!_sibling_path(params->path, ".ktx2", ktxPath, sizeof(ktxPath)))
         return false;
 
     MmapImage file = mmapFile(ktxPath, true);
@@ -222,101 +222,49 @@ static void _texture_data_load(void *data)
         _texture_load_png(params);
 }
 
-PhStatus ph_mesh_create_from_file(PhDeviceHandle hDevice, const char *path, PhMesh *out)
+static PhStatus _mesh_create_from_view(PhDeviceHandle hDevice, const PhMeshFileView *view, const char *meshPath, PhMesh *out)
 {
-    PH_NULL_CHECK(PH_LOG_ERROR, path);
-    PH_NULL_CHECK(PH_LOG_ERROR, out);
+    const PhMeshFileHeader *h = view->header;
 
-    FdnThreadPool threadPool;
-    long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
-    fdn_threadpool_init(&threadPool, nprocs);
-    TextureLoadParamVec paramVec;
-    TextureLoadParamVec_init(&paramVec);
+    PH_LOG_INFO("Loading %s: %u submeshes, %u vertices, %u indices, %u materials",
+                meshPath, h->subMeshCount, h->vertexCount, h->indexCount, h->materialCount);
 
-    pthread_mutex_t texVecMutex = PTHREAD_MUTEX_INITIALIZER;
-
-    const struct aiScene *scene = aiImportFile(path,
-        aiProcess_Triangulate |
-        aiProcess_GenNormals |
-        aiProcess_FlipUVs |
-        aiProcess_JoinIdenticalVertices |
-        aiProcess_PreTransformVertices);
-
-    PH_CHECK_OR_RETURN(PH_LOG_ERROR, scene != NULL, PH_ERR_INVALID_ARG);
-    PH_CHECK_OR_RETURN(PH_LOG_ERROR, scene->mNumMeshes > 0, PH_ERR_INVALID_ARG);
-
-    /* Count total vertices and indices across all meshes */
-    uint32_t totalVertices = 0;
-    uint32_t totalIndices  = 0;
-    for (unsigned m = 0; m < scene->mNumMeshes; m++)
-    {
-        const struct aiMesh *aimesh = scene->mMeshes[m];
-        totalVertices += aimesh->mNumVertices;
-        for (unsigned f = 0; f < aimesh->mNumFaces; f++)
-            totalIndices += aimesh->mFaces[f].mNumIndices;
-    }
-
-    PH_LOG_INFO("Loading %s: %u meshes, %u vertices, %u indices",
-                path, scene->mNumMeshes, totalVertices, totalIndices);
-
-    PhVertex *vertices = malloc(totalVertices * sizeof(PhVertex));
-    uint32_t *indices  = malloc(totalIndices  * sizeof(uint32_t));
-    if (!vertices || !indices)
-    {
-        free(vertices);
-        free(indices);
-        aiReleaseImport(scene);
-        return PH_ERR_OUT_OF_MEMORY;
-    }
-
-    MaterialVec_init(&out->materials);
-    PhSubMeshVec_init(&out->subMeshes);
-    MaterialVec_reserve(&out->materials, scene->mNumMaterials);
-    PhSubMeshVec_reserve(&out->subMeshes, scene->mNumMeshes);
-
-    PhMaterial *materials = calloc(scene->mNumMaterials, sizeof(PhMaterial));
+    PhMaterial *materials = calloc(h->materialCount ? h->materialCount : 1, sizeof(PhMaterial));
     if (!materials)
-    {
-        free(vertices);
-        free(indices);
-        aiReleaseImport(scene);
         return PH_ERR_OUT_OF_MEMORY;
-    }
-    for (uint32_t i = 0; i < scene->mNumMaterials; i++)
-    {
+    for (uint32_t i = 0; i < h->materialCount; i++)
         MatTexVec_init(&materials[i].textures);
-    }
 
-    const char *lastSlash = strrchr(path, '/');
-    size_t dirLen = lastSlash ? (size_t)(lastSlash - path + 1) : 0;
+    const char *lastSlash = strrchr(meshPath, '/');
+    size_t      dirLen    = lastSlash ? (size_t)(lastSlash - meshPath + 1) : 0;
 
-    uint32_t maxJobs = scene->mNumMaterials * AI_TEXTURE_TYPE_MAX;
-    TextureLoadParamVec_reserve(&paramVec, maxJobs);
+    FdnThreadPool       threadPool;
+    TextureLoadParamVec paramVec;
+    pthread_mutex_t     texVecMutex = PTHREAD_MUTEX_INITIALIZER;
+    long                nprocs      = sysconf(_SC_NPROCESSORS_ONLN);
+    fdn_threadpool_init(&threadPool, nprocs > 0 ? (size_t)nprocs : 4);
+    TextureLoadParamVec_init(&paramVec);
+    TextureLoadParamVec_reserve(&paramVec, (size_t)h->materialCount * AI_TEXTURE_TYPE_MAX);
 
-    for (uint32_t i = 0; i < scene->mNumMaterials; i++)
+    for (uint32_t i = 0; i < h->materialCount; i++)
     {
-        const struct aiMaterial *mat = scene->mMaterials[i];
-        struct aiString matName;
-        aiGetMaterialString(mat, AI_MATKEY_NAME, &matName);
-        PH_LOG_INFO("Loading textures for material: %s", matName.data);
-        for (uint32_t j = 0; j < AI_TEXTURE_TYPE_MAX; j++)
+        const PhMeshFileMaterial *mat     = &view->materials[i];
+        const char               *matName = ph_mesh_file_string(view, mat->name);
+        for (uint32_t t = 0; t < AI_TEXTURE_TYPE_MAX; t++)
         {
-            struct aiString texPath;
-            if (aiGetMaterialTexture(mat, j, 0, &texPath,
-                        NULL, NULL, NULL, NULL, NULL, NULL) != aiReturn_SUCCESS)
-            {
+            const char *texPath = ph_mesh_file_string(view, mat->texturePaths[t]);
+            if (!texPath)
                 continue;
-            }
 
-            PH_LOG_INFO("\t Found %s texture for material: %s", aiTextureTypeToString(j), matName.data);
+            PH_LOG_INFO("\t Found %s texture for material: %s", aiTextureTypeToString(t), matName ? matName : "");
 
             TextureLoadParams loadParams = {
-                .textureType = j,
-                .hDevice = hDevice,
-                .material = &materials[i],
+                .textureType = t,
+                .hDevice     = hDevice,
+                .material    = &materials[i],
                 .texVecMutex = &texVecMutex,
             };
-            snprintf(loadParams.path, sizeof(loadParams.path), "%.*s%s", (int)dirLen, path, texPath.data);
+            snprintf(loadParams.path, sizeof(loadParams.path), "%.*s%s", (int)dirLen, meshPath, texPath);
 
             TextureLoadParamVec_push(&paramVec, loadParams);
             fdn_threadpool_submit(&threadPool, _texture_data_load, &paramVec.data[paramVec.len - 1]);
@@ -324,74 +272,116 @@ PhStatus ph_mesh_create_from_file(PhDeviceHandle hDevice, const char *path, PhMe
     }
 
     fdn_threadpool_wait(&threadPool);
+    fdn_threadpool_free(&threadPool);
+    TextureLoadParamVec_free(&paramVec);
 
-    for (uint32_t i = 0; i < scene->mNumMaterials; i++)
+    MaterialVec_init(&out->materials);
+    MaterialVec_reserve(&out->materials, h->materialCount);
+    for (uint32_t i = 0; i < h->materialCount; i++)
         MaterialVec_push(&out->materials, materials[i]);
+    free(materials);
+
+    PhSubMeshVec_init(&out->subMeshes);
+    PhSubMeshVec_reserve(&out->subMeshes, h->subMeshCount);
+    for (uint32_t s = 0; s < h->subMeshCount; s++)
     {
-        free(materials);
+        const PhMeshFileSubMesh *sub = &view->subMeshes[s];
+        PhSubMeshVec_push(&out->subMeshes, (PhSubMesh){
+            .numIndices     = sub->indexCount,
+            .indicesHandle  = sub->indexOffset,
+            .materialHandle = sub->materialIndex,
+        });
     }
 
-    uint32_t vertOff = 0;
-    uint32_t idxOff  = 0;
-    for (unsigned m = 0; m < scene->mNumMeshes; m++)
+    PhVertexSpan vertSpan = PhVertexSpan_from((PhVertex *)view->vertices, h->vertexCount);
+    PhIndexSpan  idxSpan  = PhIndexSpan_from((uint32_t *)view->indices, h->indexCount);
+    PhStatus     status   = ph_mesh_create(hDevice, vertSpan, idxSpan, out);
+
+    out->vertices = PhVertexSpan_from(NULL, 0);
+    out->indices  = PhIndexSpan_from(NULL, 0);
+    return status;
+}
+
+PhStatus ph_mesh_create_from_file(PhDeviceHandle hDevice, const char *path, PhMesh *out)
+{
+    PH_NULL_CHECK(PH_LOG_ERROR, path);
+    PH_NULL_CHECK(PH_LOG_ERROR, out);
+
+    char bakedPath[1024];
+    if (_sibling_path(path, ".phmesh", bakedPath, sizeof(bakedPath)))
     {
-        const struct aiMesh *aimesh = scene->mMeshes[m];
-        PH_LOG_INFO("Loading assimp submesh %d", m);
-        PhSubMesh submesh = {
-            .indicesHandle  = idxOff,
-            .materialHandle = aimesh->mMaterialIndex,
-        };
-
-        for (unsigned v = 0; v < aimesh->mNumVertices; v++)
+        MmapImage file = mmapFile(bakedPath, true);
+        if (file.data)
         {
-            PhVertex *dst = &vertices[vertOff + v];
-            dst->position[0] = aimesh->mVertices[v].x;
-            dst->position[1] = aimesh->mVertices[v].y;
-            dst->position[2] = aimesh->mVertices[v].z;
-
-            if (aimesh->mNormals)
+            PhMeshFileView view;
+            const char    *error = NULL;
+            if (ph_mesh_file_validate(file.data, file.size, &view, &error))
             {
-                dst->normal[0] = aimesh->mNormals[v].x;
-                dst->normal[1] = aimesh->mNormals[v].y;
-                dst->normal[2] = aimesh->mNormals[v].z;
+                PH_LOG_INFO("Loading baked mesh %s", bakedPath);
+                PhStatus status = _mesh_create_from_view(hDevice, &view, bakedPath, out);
+                munmap(file.data, file.size);
+                return status;
             }
-            else
-            {
-                memset(dst->normal, 0, sizeof(dst->normal));
-            }
-
-            if (aimesh->mTextureCoords[0])
-            {
-                dst->texCoord[0] = aimesh->mTextureCoords[0][v].x;
-                dst->texCoord[1] = aimesh->mTextureCoords[0][v].y;
-            }
-            else
-            {
-                memset(dst->texCoord, 0, sizeof(dst->texCoord));
-            }
+            PH_LOG_WARN("Can't use %s (%s); importing %s instead", bakedPath, error, path);
+            munmap(file.data, file.size);
         }
-
-        for (unsigned f = 0; f < aimesh->mNumFaces; f++)
-        {
-            const struct aiFace *face = &aimesh->mFaces[f];
-            for (unsigned i = 0; i < face->mNumIndices; i++)
-                indices[idxOff++] = vertOff + face->mIndices[i];
-        }
-        submesh.numIndices = idxOff - submesh.indicesHandle;
-
-        PhSubMeshVec_push(&out->subMeshes, submesh);
-        vertOff += aimesh->mNumVertices;
     }
 
-    aiReleaseImport(scene);
+    void  *data = NULL;
+    size_t size = 0;
+    PH_CHECK(PH_LOG_ERROR, ph_mesh_file_build(path, &data, &size));
 
-    PhVertexSpan vertSpan = PhVertexSpan_from(vertices, totalVertices);
-    PhIndexSpan  idxSpan  = PhIndexSpan_from(indices, totalIndices);
+    PhMeshFileView view;
+    const char    *error  = NULL;
+    PhStatus       status = PH_ERR_UNKNOWN;
+    if (ph_mesh_file_validate(data, size, &view, &error))
+        status = _mesh_create_from_view(hDevice, &view, path, out);
+    else
+        PH_LOG_ERROR("Imported %s, but the result is invalid: %s", path, error);
 
-    PhStatus status = ph_mesh_create(hDevice, vertSpan, idxSpan, out);
+    free(data);
+    return status;
+}
 
-    free(vertices);
-    free(indices);
+PhStatus ph_mesh_bake(const char *srcPath, const char *outPath)
+{
+    PH_NULL_CHECK(PH_LOG_ERROR, srcPath);
+    PH_NULL_CHECK(PH_LOG_ERROR, outPath);
 
+    void  *data = NULL;
+    size_t size = 0;
+    PH_CHECK(PH_LOG_ERROR, ph_mesh_file_build(srcPath, &data, &size));
+
+    char tmpPath[1024];
+    int  n = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", outPath);
+    PhStatus status = PH_SUCCESS;
+    FILE    *f      = NULL;
+    if (n <= 0 || (size_t)n >= sizeof(tmpPath))
+    {
+        PH_LOG_ERROR("Output path too long: %s", outPath);
+        status = PH_ERR_INVALID_ARG;
+    }
+    else if (!(f = fopen(tmpPath, "wb")))
+    {
+        PH_LOG_ERROR("Can't write %s", tmpPath);
+        status = PH_ERR_INVALID_ARG;
+    }
+    else
+    {
+        bool written = fwrite(data, 1, size, f) == size;
+        bool closed  = fclose(f) == 0;
+        if (!written || !closed || rename(tmpPath, outPath) != 0)
+        {
+            PH_LOG_ERROR("Failed writing %s", outPath);
+            remove(tmpPath);
+            status = PH_ERR_UNKNOWN;
+        }
+        else
+        {
+            PH_LOG_INFO("Baked %s (%zu bytes)", outPath, size);
+        }
+    }
+
+    free(data);
     return status;
 }

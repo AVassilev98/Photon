@@ -57,3 +57,4 @@ typedef struct PhRenderObjectCreateInfo {
 PhStatus ph_render_object_create(PhRenderObjectCreateInfo createInfo, PhRenderObject *out);
 PhStatus ph_mesh_create(PhDeviceHandle hDevice, PhVertexSpan vertices, PhIndexSpan indices, PhMesh *out);
 PhStatus ph_mesh_create_from_file(PhDeviceHandle hDevice, const char *path, PhMesh *out);
+PhStatus ph_mesh_bake(const char *srcPath, const char *outPath);

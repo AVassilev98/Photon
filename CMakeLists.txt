@@ -135,6 +135,7 @@ add_library(photon
     src/photon_pipeline.c
     src/photon_mesh.c
     src/photon_ktx2.c
+    src/photon_mesh_file.c
     src/photon_ubo.c
     src/vma.cpp
 )
@@ -171,6 +172,11 @@ target_compile_options(photon PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>
     $<$<C_COMPILER_ID:MSVC>:/W4>
 )
+
+# Build-time tool: bakes a scene file into Photon's mesh format (.phmesh),
+# so applications can skip the assimp import at runtime.
+add_executable(photon_bake_mesh tools/bake_mesh.c)
+target_link_libraries(photon_bake_mesh PRIVATE photon)
 
 if(PHOTON_BUILD_EXAMPLES)
     add_subdirectory(examples)
