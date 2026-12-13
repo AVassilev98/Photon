@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PH_MESH_FILE_VERSION 3
+#define PH_MESH_FILE_VERSION 4
 #define PH_MESH_FILE_NO_STRING UINT32_MAX
 
 typedef struct PhMeshFileHeader {
@@ -25,6 +25,9 @@ typedef struct PhMeshFileHeader {
     uint64_t materialsOffset;
     uint64_t stringsOffset;
     uint64_t stringsSize;
+    uint64_t lightsOffset;
+    uint32_t lightCount;
+    uint32_t reserved;
 } PhMeshFileHeader;
 
 typedef struct PhMeshFileSubMesh {
@@ -47,6 +50,15 @@ typedef struct PhMeshFileMaterial {
     uint32_t doubleSided;
 } PhMeshFileMaterial;
 
+typedef struct PhMeshFileLight {
+    uint32_t name;          /* string offset */
+    uint32_t type;          /* PhLightType */
+    float    position[3];
+    float    direction[3];
+    float    color[3];      /* includes intensity */
+    uint32_t reserved;
+} PhMeshFileLight;
+
 /* A validated view into a mesh file held in memory. */
 typedef struct PhMeshFileView {
     const PhMeshFileHeader   *header;
@@ -54,6 +66,7 @@ typedef struct PhMeshFileView {
     const uint32_t           *indices;
     const PhMeshFileSubMesh  *subMeshes;
     const PhMeshFileMaterial *materials;
+    const PhMeshFileLight    *lights;
     const char               *strings;
 } PhMeshFileView;
 

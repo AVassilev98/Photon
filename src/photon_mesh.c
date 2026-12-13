@@ -267,6 +267,8 @@ static PhStatus _mesh_create_from_view(PhDeviceHandle hDevice, const PhMeshFileV
         materials[i].alphaMode       = (PhAlphaMode)src->alphaMode;
         materials[i].alphaCutoff     = src->alphaCutoff;
         materials[i].doubleSided     = src->doubleSided != 0;
+        const char *name             = ph_mesh_file_string(view, src->name);
+        materials[i].name            = name ? strdup(name) : NULL;
     }
 
     /* assimp lists one glTF texture under several types (base colour as DIFFUSE and
@@ -356,6 +358,22 @@ static PhStatus _mesh_create_from_view(PhDeviceHandle hDevice, const PhMeshFileV
             .boundsMin      = { sub->boundsMin[0], sub->boundsMin[1], sub->boundsMin[2] },
             .boundsMax      = { sub->boundsMax[0], sub->boundsMax[1], sub->boundsMax[2] },
         });
+    }
+
+    PhLightVec_init(&out->lights);
+    PhLightVec_reserve(&out->lights, h->lightCount);
+    for (uint32_t l = 0; l < h->lightCount; l++)
+    {
+        const PhMeshFileLight *src  = &view->lights[l];
+        const char            *name = ph_mesh_file_string(view, src->name);
+        PhLight light = {
+            .name      = name ? strdup(name) : NULL,
+            .type      = (PhLightType)src->type,
+            .position  = { src->position[0], src->position[1], src->position[2] },
+            .direction = { src->direction[0], src->direction[1], src->direction[2] },
+            .color     = { src->color[0], src->color[1], src->color[2] },
+        };
+        PhLightVec_push(&out->lights, light);
     }
 
     glm_vec3_copy((float *)view->vertices[0].position, out->boundsMin);

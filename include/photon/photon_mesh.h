@@ -51,6 +51,21 @@ typedef struct PhSubMesh {
 
 FDN_VEC_DEFINE(PhSubMesh, PhSubMeshVec)
 
+typedef enum PhLightType {
+    PH_LIGHT_TYPE_DIRECTIONAL = 0,
+    PH_LIGHT_TYPE_POINT       = 1,
+    PH_LIGHT_TYPE_SPOT        = 2,
+} PhLightType;
+
+typedef struct PhLight {
+    char *name;
+    PhLightType type;
+    vec3 position;
+    vec3 direction;
+    vec3 color;
+} PhLight;
+FDN_VEC_DEFINE(PhLight, PhLightVec)
+
 
 typedef struct PhMesh {
     PhVertexSpan vertices;
@@ -59,6 +74,7 @@ typedef struct PhMesh {
     PhBuffer gpuIndexBuffer;
     PhSubMeshVec subMeshes;
     MaterialVec materials;
+    PhLightVec lights;
     vec3 boundsMin;
     vec3 boundsMax;
 } PhMesh;

@@ -87,6 +87,7 @@ bool ph_mesh_file_validate(const void *data, size_t size, PhMeshFileView *pView,
         !_section_ok(h->indicesOffset,   h->indexCount,    sizeof(uint32_t),           size) ||
         !_section_ok(h->subMeshesOffset, h->subMeshCount,  sizeof(PhMeshFileSubMesh),  size) ||
         !_section_ok(h->materialsOffset, h->materialCount, sizeof(PhMeshFileMaterial), size) ||
+        !_section_ok(h->lightsOffset,    h->lightCount,    sizeof(PhMeshFileLight),    size) ||
         !_section_ok(h->stringsOffset,   h->stringsSize,   1,                          size))
         FAIL("a section runs past the end of the file");
 
@@ -96,6 +97,7 @@ bool ph_mesh_file_validate(const void *data, size_t size, PhMeshFileView *pView,
         .indices   = (const uint32_t *)(bytes + h->indicesOffset),
         .subMeshes = (const PhMeshFileSubMesh *)(bytes + h->subMeshesOffset),
         .materials = (const PhMeshFileMaterial *)(bytes + h->materialsOffset),
+        .lights    = (const PhMeshFileLight *)(bytes + h->lightsOffset),
         .strings   = (const char *)(bytes + h->stringsOffset),
     };
 
@@ -125,6 +127,14 @@ bool ph_mesh_file_validate(const void *data, size_t size, PhMeshFileView *pView,
         for (uint32_t t = 0; t < AI_TEXTURE_TYPE_MAX; t++)
             if (!_string_ok(h, mat->texturePaths[t]))
                 FAIL("texture path out of range");
+    }
+
+    for (uint32_t l = 0; l < h->lightCount; l++)
+    {
+        if (!_string_ok(h, view.lights[l].name))
+            FAIL("light name out of range");
+        if (view.lights[l].type > PH_LIGHT_TYPE_SPOT)
+            FAIL("unknown light type");
     }
 
     *pView  = view;
@@ -165,18 +175,14 @@ static uint32_t _string_add(StringBlock *b, const char *s)
     return (uint32_t)(b->len - n);
 }
 
-PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
+/* Builds the file from a post-processed scene. lightNames holds each light's name from
+ * before post-processing, as PreTransformVertices renames lights to light_<index>. */
+static PhStatus _mesh_file_build_scene(const struct aiScene *scene, const struct aiString *lightNames,
+                                       const char *srcPath, void **ppData, size_t *pSize)
 {
-    const struct aiScene *scene = aiImportFile(srcPath, PH_MESH_IMPORT_FLAGS);
-    if (!scene)
-    {
-        PH_LOG_ERROR("assimp could not import %s: %s", srcPath, aiGetErrorString());
-        return PH_ERR_INVALID_ARG;
-    }
     if (scene->mNumMeshes == 0)
     {
         PH_LOG_ERROR("%s has no meshes", srcPath);
-        aiReleaseImport(scene);
         return PH_ERR_INVALID_ARG;
     }
 
@@ -193,7 +199,6 @@ PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
     {
         PH_LOG_ERROR("%s: unsupported mesh size (%llu vertices, %llu indices)", srcPath,
                      (unsigned long long)vertexCount, (unsigned long long)indexCount);
-        aiReleaseImport(scene);
         return PH_ERR_INVALID_ARG;
     }
 
@@ -206,7 +211,6 @@ PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
     PhMeshFileMaterial *materials = calloc(scene->mNumMaterials ? scene->mNumMaterials : 1, sizeof(*materials));
     if (!materials)
     {
-        aiReleaseImport(scene);
         return PH_ERR_OUT_OF_MEMORY;
     }
     bool stringsOk = true;
@@ -259,11 +263,42 @@ PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
             stringsOk = materials[i].texturePaths[t] != PH_MESH_FILE_NO_STRING;
         }
     }
+
+    /* Lights. PreTransformVertices has already moved them into world space. */
+    PhMeshFileLight *lights     = calloc(scene->mNumLights ? scene->mNumLights : 1, sizeof(*lights));
+    uint32_t         lightCount = 0;
+    stringsOk = stringsOk && lights != NULL;
+    for (uint32_t i = 0; i < scene->mNumLights && stringsOk; i++)
+    {
+        const struct aiLight *src = scene->mLights[i];
+        PhMeshFileLight      *dst = &lights[lightCount];
+        switch (src->mType)
+        {
+            case aiLightSource_DIRECTIONAL: dst->type = PH_LIGHT_TYPE_DIRECTIONAL; break;
+            case aiLightSource_POINT:       dst->type = PH_LIGHT_TYPE_POINT;       break;
+            case aiLightSource_SPOT:        dst->type = PH_LIGHT_TYPE_SPOT;        break;
+            default: continue;
+        }
+        const struct aiString *name = &lightNames[i];
+        dst->name         = name->length ? _string_add(&strings, name->data) : PH_MESH_FILE_NO_STRING;
+        stringsOk         = !name->length || dst->name != PH_MESH_FILE_NO_STRING;
+        dst->position[0]  = src->mPosition.x;
+        dst->position[1]  = src->mPosition.y;
+        dst->position[2]  = src->mPosition.z;
+        dst->direction[0] = src->mDirection.x;
+        dst->direction[1] = src->mDirection.y;
+        dst->direction[2] = src->mDirection.z;
+        dst->color[0]     = src->mColorDiffuse.r;
+        dst->color[1]     = src->mColorDiffuse.g;
+        dst->color[2]     = src->mColorDiffuse.b;
+        lightCount++;
+    }
+
     if (!stringsOk)
     {
+        free(lights);
         free(materials);
         free(strings.data);
-        aiReleaseImport(scene);
         return PH_ERR_OUT_OF_MEMORY;
     }
 
@@ -276,6 +311,7 @@ PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
         .indexCount       = (uint32_t)indexCount,
         .subMeshCount     = scene->mNumMeshes,
         .materialCount    = scene->mNumMaterials,
+        .lightCount       = lightCount,
         .stringsSize      = strings.len,
     };
     memcpy(h.magic, k_magic, sizeof(k_magic));
@@ -283,20 +319,23 @@ PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
     h.indicesOffset   = _align16(h.verticesOffset  + vertexCount * sizeof(PhVertex));
     h.subMeshesOffset = _align16(h.indicesOffset   + indexCount * sizeof(uint32_t));
     h.materialsOffset = _align16(h.subMeshesOffset + (uint64_t)h.subMeshCount * sizeof(PhMeshFileSubMesh));
-    h.stringsOffset   = _align16(h.materialsOffset + (uint64_t)h.materialCount * sizeof(PhMeshFileMaterial));
+    h.lightsOffset    = _align16(h.materialsOffset + (uint64_t)h.materialCount * sizeof(PhMeshFileMaterial));
+    h.stringsOffset   = _align16(h.lightsOffset    + (uint64_t)h.lightCount * sizeof(PhMeshFileLight));
     uint64_t size     = h.stringsOffset + h.stringsSize;
 
     uint8_t *data = calloc(1, size);
     if (!data)
     {
+        free(lights);
         free(materials);
         free(strings.data);
-        aiReleaseImport(scene);
         return PH_ERR_OUT_OF_MEMORY;
     }
 
     memcpy(data, &h, sizeof(h));
     memcpy(data + h.materialsOffset, materials, (size_t)h.materialCount * sizeof(PhMeshFileMaterial));
+    memcpy(data + h.lightsOffset, lights, (size_t)h.lightCount * sizeof(PhMeshFileLight));
+    free(lights);
     if (strings.len)
         memcpy(data + h.stringsOffset, strings.data, strings.len);
     free(materials);
@@ -355,9 +394,49 @@ PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
         vertOff += aimesh->mNumVertices;
     }
 
-    aiReleaseImport(scene);
 
     *ppData = data;
     *pSize  = (size_t)size;
     return PH_SUCCESS;
+}
+
+PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
+{
+    const struct aiScene *scene = aiImportFile(srcPath, 0);
+    if (!scene)
+    {
+        PH_LOG_ERROR("assimp could not import %s: %s", srcPath, aiGetErrorString());
+        return PH_ERR_INVALID_ARG;
+    }
+
+    unsigned         lightCount = scene->mNumLights;
+    struct aiString *lightNames = calloc(lightCount ? lightCount : 1, sizeof(*lightNames));
+    if (!lightNames)
+    {
+        aiReleaseImport(scene);
+        return PH_ERR_OUT_OF_MEMORY;
+    }
+    for (unsigned i = 0; i < scene->mNumLights; i++)
+        lightNames[i] = scene->mLights[i]->mName;
+
+    /* On failure this releases the scene. */
+    scene = aiApplyPostProcessing(scene, PH_MESH_IMPORT_FLAGS);
+    if (!scene)
+    {
+        PH_LOG_ERROR("assimp could not process %s: %s", srcPath, aiGetErrorString());
+        free(lightNames);
+        return PH_ERR_INVALID_ARG;
+    }
+    if (scene->mNumLights != lightCount)
+    {
+        PH_LOG_ERROR("%s: post-processing changed the light count (%u to %u)", srcPath, lightCount, scene->mNumLights);
+        free(lightNames);
+        aiReleaseImport(scene);
+        return PH_ERR_INVALID_ARG;
+    }
+
+    PhStatus status = _mesh_file_build_scene(scene, lightNames, srcPath, ppData, pSize);
+    free(lightNames);
+    aiReleaseImport(scene);
+    return status;
 }
