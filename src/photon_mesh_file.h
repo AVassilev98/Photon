@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PH_MESH_FILE_VERSION 2
+#define PH_MESH_FILE_VERSION 3
 #define PH_MESH_FILE_NO_STRING UINT32_MAX
 
 typedef struct PhMeshFileHeader {
@@ -32,6 +32,8 @@ typedef struct PhMeshFileSubMesh {
     uint32_t indexCount;
     uint32_t materialIndex;
     uint32_t reserved;
+    float    boundsMin[3];
+    float    boundsMax[3];
 } PhMeshFileSubMesh;
 
 typedef struct PhMeshFileMaterial {
@@ -40,6 +42,9 @@ typedef struct PhMeshFileMaterial {
     float    baseColorFactor[4];
     float    metallicFactor;
     float    roughnessFactor;
+    uint32_t alphaMode;
+    float    alphaCutoff;
+    uint32_t doubleSided;
 } PhMeshFileMaterial;
 
 /* A validated view into a mesh file held in memory. */

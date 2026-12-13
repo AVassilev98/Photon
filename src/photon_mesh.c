@@ -142,6 +142,29 @@ static bool _sibling_path(const char *path, const char *ext, char *out, size_t o
     return n > 0 && (size_t)n < outSize;
 }
 
+static bool _texture_type_is_color(unsigned type)
+{
+    return type == aiTextureType_DIFFUSE || type == aiTextureType_BASE_COLOR || type == aiTextureType_EMISSIVE;
+}
+
+/* sRGB and linear variants of a format hold identical bits, so the material's use of
+ * a texture decides how it's decoded, whatever its file was tagged with. */
+static VkFormat _texture_format_for_type(VkFormat format, unsigned type)
+{
+    bool color = _texture_type_is_color(type);
+    switch (format)
+    {
+        case VK_FORMAT_BC7_UNORM_BLOCK:
+        case VK_FORMAT_BC7_SRGB_BLOCK:
+            return color ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+            return color ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        default:
+            return format;
+    }
+}
+
 static bool _texture_load_ktx2(TextureLoadParams *params)
 {
     char ktxPath[sizeof(params->path) + 8];
@@ -167,7 +190,7 @@ static bool _texture_load_ktx2(TextureLoadParams *params)
     else
     {
         PhTextureCreateInfo texInfo = {
-            .format        = image.format,
+            .format        = _texture_format_for_type(image.format, params->textureType),
             .data          = (void *)image.data,
             .width         = image.width,
             .height        = image.height,
@@ -203,10 +226,8 @@ static void _texture_load_png(TextureLoadParams *params)
         return;
     }
 
-    bool srgb = params->textureType == aiTextureType_DIFFUSE || params->textureType == aiTextureType_BASE_COLOR ||
-                params->textureType == aiTextureType_EMISSIVE;
     PhTextureCreateInfo texInfo = {
-        .format   = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
+        .format   = _texture_format_for_type(VK_FORMAT_R8G8B8A8_UNORM, params->textureType),
         .data     = pixels,
         .width    = (uint32_t)w,
         .height   = (uint32_t)h,
@@ -243,6 +264,9 @@ static PhStatus _mesh_create_from_view(PhDeviceHandle hDevice, const PhMeshFileV
         memcpy(materials[i].baseColorFactor, src->baseColorFactor, sizeof(src->baseColorFactor));
         materials[i].metallicFactor  = src->metallicFactor;
         materials[i].roughnessFactor = src->roughnessFactor;
+        materials[i].alphaMode       = (PhAlphaMode)src->alphaMode;
+        materials[i].alphaCutoff     = src->alphaCutoff;
+        materials[i].doubleSided     = src->doubleSided != 0;
     }
 
     /* assimp lists one glTF texture under several types (base colour as DIFFUSE and
@@ -329,6 +353,8 @@ static PhStatus _mesh_create_from_view(PhDeviceHandle hDevice, const PhMeshFileV
             .numIndices     = sub->indexCount,
             .indicesHandle  = sub->indexOffset,
             .materialHandle = sub->materialIndex,
+            .boundsMin      = { sub->boundsMin[0], sub->boundsMin[1], sub->boundsMin[2] },
+            .boundsMax      = { sub->boundsMax[0], sub->boundsMax[1], sub->boundsMax[2] },
         });
     }
 

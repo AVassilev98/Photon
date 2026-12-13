@@ -20,6 +20,12 @@ FDN_SPAN_DEFINE(uint32_t, PhIndexSpan)
 
 #define PH_MATERIAL_NO_TEXTURE UINT32_MAX
 
+typedef enum PhAlphaMode {
+    PH_ALPHA_MODE_OPAQUE = 0,
+    PH_ALPHA_MODE_MASK   = 1,
+    PH_ALPHA_MODE_BLEND  = 2,
+} PhAlphaMode;
+
 FDN_VEC_DEFINE(PhTexture, MatTexVec)
 typedef struct PhMaterial {
     char *name;
@@ -27,6 +33,9 @@ typedef struct PhMaterial {
     vec4 baseColorFactor;
     float metallicFactor;
     float roughnessFactor;
+    PhAlphaMode alphaMode;
+    float alphaCutoff;
+    bool doubleSided;
     MatTexVec textures;
     PhPerFrameResourceHandle descriptorHandle;
 } PhMaterial;
@@ -36,6 +45,8 @@ typedef struct PhSubMesh {
     size_t numIndices;
     uint32_t indicesHandle;
     uint32_t materialHandle;
+    vec3 boundsMin;
+    vec3 boundsMax;
 } PhSubMesh;
 
 FDN_VEC_DEFINE(PhSubMesh, PhSubMeshVec)

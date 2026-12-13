@@ -1,10 +1,12 @@
 #include "photon_mesh_file.h"
 
 #include "photon/photon_log.h"
+#include <assimp/GltfMaterial.h>
 #include <assimp/cimport.h>
 #include <assimp/material.h>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,6 +120,8 @@ bool ph_mesh_file_validate(const void *data, size_t size, PhMeshFileView *pView,
         const PhMeshFileMaterial *mat = &view.materials[m];
         if (!_string_ok(h, mat->name))
             FAIL("material name out of range");
+        if (mat->alphaMode > PH_ALPHA_MODE_BLEND)
+            FAIL("unknown alpha mode");
         for (uint32_t t = 0; t < AI_TEXTURE_TYPE_MAX; t++)
             if (!_string_ok(h, mat->texturePaths[t]))
                 FAIL("texture path out of range");
@@ -225,6 +229,26 @@ PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
         if (aiGetMaterialFloat(mat, AI_MATKEY_ROUGHNESS_FACTOR, &materials[i].roughnessFactor) != aiReturn_SUCCESS)
             materials[i].roughnessFactor = 1.0f;
 
+        /* glTF alpha mode; other formats only have an opacity value. */
+        struct aiString alphaMode;
+        float           opacity = 1.0f;
+        materials[i].alphaMode = PH_ALPHA_MODE_OPAQUE;
+        if (aiGetMaterialString(mat, AI_MATKEY_GLTF_ALPHAMODE, &alphaMode) == aiReturn_SUCCESS)
+        {
+            if (strcmp(alphaMode.data, "MASK") == 0)
+                materials[i].alphaMode = PH_ALPHA_MODE_MASK;
+            else if (strcmp(alphaMode.data, "BLEND") == 0)
+                materials[i].alphaMode = PH_ALPHA_MODE_BLEND;
+        }
+        else if (aiGetMaterialFloat(mat, AI_MATKEY_OPACITY, &opacity) == aiReturn_SUCCESS && opacity < 1.0f)
+        {
+            materials[i].alphaMode = PH_ALPHA_MODE_BLEND;
+        }
+        if (aiGetMaterialFloat(mat, AI_MATKEY_GLTF_ALPHACUTOFF, &materials[i].alphaCutoff) != aiReturn_SUCCESS)
+            materials[i].alphaCutoff = 0.5f;
+        int twoSided = 0;
+        materials[i].doubleSided = aiGetMaterialInteger(mat, AI_MATKEY_TWOSIDED, &twoSided) == aiReturn_SUCCESS && twoSided;
+
         for (uint32_t t = 0; t < AI_TEXTURE_TYPE_MAX; t++)
         {
             struct aiString texPath;
@@ -289,6 +313,11 @@ PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
         const struct aiMesh *aimesh = scene->mMeshes[m];
         subMeshes[m].indexOffset   = idxOff;
         subMeshes[m].materialIndex = aimesh->mMaterialIndex;
+        for (int c = 0; c < 3; c++)
+        {
+            subMeshes[m].boundsMin[c] = aimesh->mNumVertices ? FLT_MAX : 0.0f;
+            subMeshes[m].boundsMax[c] = aimesh->mNumVertices ? -FLT_MAX : 0.0f;
+        }
 
         /* Unset normals and UVs stay zero from calloc. */
         for (unsigned v = 0; v < aimesh->mNumVertices; v++)
@@ -297,6 +326,11 @@ PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
             dst->position[0] = aimesh->mVertices[v].x;
             dst->position[1] = aimesh->mVertices[v].y;
             dst->position[2] = aimesh->mVertices[v].z;
+            for (int c = 0; c < 3; c++)
+            {
+                subMeshes[m].boundsMin[c] = fminf(subMeshes[m].boundsMin[c], dst->position[c]);
+                subMeshes[m].boundsMax[c] = fmaxf(subMeshes[m].boundsMax[c], dst->position[c]);
+            }
             if (aimesh->mNormals)
             {
                 dst->normal[0] = aimesh->mNormals[v].x;
