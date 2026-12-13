@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PH_MESH_FILE_VERSION 1
+#define PH_MESH_FILE_VERSION 2
 #define PH_MESH_FILE_NO_STRING UINT32_MAX
 
 typedef struct PhMeshFileHeader {
@@ -37,6 +37,9 @@ typedef struct PhMeshFileSubMesh {
 typedef struct PhMeshFileMaterial {
     uint32_t name;                               /* string offset */
     uint32_t texturePaths[AI_TEXTURE_TYPE_MAX];  /* string offsets, or PH_MESH_FILE_NO_STRING */
+    float    baseColorFactor[4];
+    float    metallicFactor;
+    float    roughnessFactor;
 } PhMeshFileMaterial;
 
 /* A validated view into a mesh file held in memory. */

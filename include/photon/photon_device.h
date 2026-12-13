@@ -182,7 +182,7 @@ PhStatus ph_device_per_frame_get(PhDeviceHandle hDevice, PhPerFrameResourceHandl
 PhStatus ph_device_per_frame_get_at(PhDeviceHandle hDevice, PhPerFrameResourceHandle handle, uint32_t index, void **ppOut);
 PhStatus ph_device_per_frame_unregister(PhDeviceHandle hDevice, PhPerFrameResourceHandle handle);
 PhStatus ph_device_image_create(PhDeviceHandle hDevice, const PhImageCreateInfo *pInfo, PhImage *pOut);
-PhStatus ph_device_image_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t size, PhImage *pImage);
+PhStatus ph_device_image_upload(PhDeviceHandle hDevice, const void *cpuData, uint32_t size, PhImage *pImage);
 PhStatus ph_device_image_upload_levels(PhDeviceHandle hDevice, const void *cpuData, uint32_t size, const uint64_t *pLevelOffsets, uint32_t levelCount, PhImage *pImage);
 bool     ph_device_supports_bc(PhDeviceHandle hDevice);
 PhStatus ph_device_image_destroy(PhDeviceHandle hDevice, PhImage *pImage);

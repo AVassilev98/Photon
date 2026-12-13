@@ -5,6 +5,7 @@
 #include <assimp/material.h>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,11 +14,41 @@ static const char k_magic[8] = { 'P', 'H', 'M', 'E', 'S', 'H', 0, 0 };
 /* Post-processing applied when importing. Part of the baked format: changing
  * it changes the output, so bump PH_MESH_FILE_VERSION with it. */
 #define PH_MESH_IMPORT_FLAGS (aiProcess_Triangulate | aiProcess_GenNormals | aiProcess_FlipUVs | \
-                              aiProcess_JoinIdenticalVertices | aiProcess_PreTransformVertices)
+                              aiProcess_CalcTangentSpace | aiProcess_JoinIdenticalVertices | \
+                              aiProcess_PreTransformVertices)
 
 static uint64_t _align16(uint64_t x)
 {
     return (x + 15) & ~(uint64_t)15;
+}
+
+/* Tangent with bitangent sign in w. Falls back to any vector perpendicular to
+ * the normal where assimp couldn't derive one (no UVs, degenerate UVs). */
+static void _tangent_write(const struct aiMesh *aimesh, unsigned v, const vec3 n, vec4 out)
+{
+    if (aimesh->mTangents && aimesh->mBitangents)
+    {
+        vec3 t = { aimesh->mTangents[v].x, aimesh->mTangents[v].y, aimesh->mTangents[v].z };
+        vec3 b = { aimesh->mBitangents[v].x, aimesh->mBitangents[v].y, aimesh->mBitangents[v].z };
+        float len = glm_vec3_norm(t);
+        if (isfinite(len) && len > 1e-6f && isfinite(glm_vec3_norm(b)))
+        {
+            vec3 nxt;
+            glm_vec3_cross((float *)n, t, nxt);
+            glm_vec3_scale(t, 1.0f / len, out);
+            out[3] = glm_vec3_dot(nxt, b) < 0.0f ? -1.0f : 1.0f;
+            return;
+        }
+    }
+
+    vec3 axis = { 1.0f, 0.0f, 0.0f };
+    if (fabsf(n[0]) > 0.9f)
+        glm_vec3_copy((vec3){ 0.0f, 1.0f, 0.0f }, axis);
+    vec3 t;
+    glm_vec3_cross(axis, (float *)n, t);
+    glm_vec3_normalize(t);
+    glm_vec3_copy(t, out);
+    out[3] = 1.0f;
 }
 
 /* ---- Validation ---------------------------------------------------------- */
@@ -181,6 +212,19 @@ PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
         struct aiString name;
         materials[i].name = aiGetMaterialString(mat, AI_MATKEY_NAME, &name) == aiReturn_SUCCESS
             ? _string_add(&strings, name.data) : PH_MESH_FILE_NO_STRING;
+
+        struct aiColor4D baseColor;
+        if (aiGetMaterialColor(mat, AI_MATKEY_BASE_COLOR, &baseColor) != aiReturn_SUCCESS)
+            baseColor = (struct aiColor4D){ 1.0f, 1.0f, 1.0f, 1.0f };
+        materials[i].baseColorFactor[0] = baseColor.r;
+        materials[i].baseColorFactor[1] = baseColor.g;
+        materials[i].baseColorFactor[2] = baseColor.b;
+        materials[i].baseColorFactor[3] = baseColor.a;
+        if (aiGetMaterialFloat(mat, AI_MATKEY_METALLIC_FACTOR, &materials[i].metallicFactor) != aiReturn_SUCCESS)
+            materials[i].metallicFactor = 1.0f;
+        if (aiGetMaterialFloat(mat, AI_MATKEY_ROUGHNESS_FACTOR, &materials[i].roughnessFactor) != aiReturn_SUCCESS)
+            materials[i].roughnessFactor = 1.0f;
+
         for (uint32_t t = 0; t < AI_TEXTURE_TYPE_MAX; t++)
         {
             struct aiString texPath;
@@ -264,6 +308,7 @@ PhStatus ph_mesh_file_build(const char *srcPath, void **ppData, size_t *pSize)
                 dst->texCoord[0] = aimesh->mTextureCoords[0][v].x;
                 dst->texCoord[1] = aimesh->mTextureCoords[0][v].y;
             }
+            _tangent_write(aimesh, v, dst->normal, dst->tangent);
         }
 
         for (unsigned f = 0; f < aimesh->mNumFaces; f++)

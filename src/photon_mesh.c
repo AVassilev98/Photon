@@ -203,8 +203,10 @@ static void _texture_load_png(TextureLoadParams *params)
         return;
     }
 
+    bool srgb = params->textureType == aiTextureType_DIFFUSE || params->textureType == aiTextureType_BASE_COLOR ||
+                params->textureType == aiTextureType_EMISSIVE;
     PhTextureCreateInfo texInfo = {
-        .format   = VK_FORMAT_R8G8B8A8_SRGB,
+        .format   = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
         .data     = pixels,
         .width    = (uint32_t)w,
         .height   = (uint32_t)h,
@@ -233,7 +235,25 @@ static PhStatus _mesh_create_from_view(PhDeviceHandle hDevice, const PhMeshFileV
     if (!materials)
         return PH_ERR_OUT_OF_MEMORY;
     for (uint32_t i = 0; i < h->materialCount; i++)
+    {
+        const PhMeshFileMaterial *src = &view->materials[i];
         MatTexVec_init(&materials[i].textures);
+        for (uint32_t t = 0; t < AI_TEXTURE_TYPE_MAX; t++)
+            materials[i].textureHandles[t] = PH_MATERIAL_NO_TEXTURE;
+        memcpy(materials[i].baseColorFactor, src->baseColorFactor, sizeof(src->baseColorFactor));
+        materials[i].metallicFactor  = src->metallicFactor;
+        materials[i].roughnessFactor = src->roughnessFactor;
+    }
+
+    /* assimp lists one glTF texture under several types (base colour as DIFFUSE and
+     * BASE_COLOR, metallic-roughness under three). Load each path once per material
+     * and point the other types at it. */
+    uint32_t (*aliasOf)[AI_TEXTURE_TYPE_MAX] = malloc(sizeof(*aliasOf) * (h->materialCount ? h->materialCount : 1));
+    if (!aliasOf)
+    {
+        free(materials);
+        return PH_ERR_OUT_OF_MEMORY;
+    }
 
     const char *lastSlash = strrchr(meshPath, '/');
     size_t      dirLen    = lastSlash ? (size_t)(lastSlash - meshPath + 1) : 0;
@@ -252,8 +272,21 @@ static PhStatus _mesh_create_from_view(PhDeviceHandle hDevice, const PhMeshFileV
         const char               *matName = ph_mesh_file_string(view, mat->name);
         for (uint32_t t = 0; t < AI_TEXTURE_TYPE_MAX; t++)
         {
+            aliasOf[i][t] = t;
             const char *texPath = ph_mesh_file_string(view, mat->texturePaths[t]);
             if (!texPath)
+                continue;
+
+            for (uint32_t prev = 0; prev < t; prev++)
+            {
+                const char *prevPath = ph_mesh_file_string(view, mat->texturePaths[prev]);
+                if (prevPath && strcmp(prevPath, texPath) == 0)
+                {
+                    aliasOf[i][t] = prev;
+                    break;
+                }
+            }
+            if (aliasOf[i][t] != t)
                 continue;
 
             PH_LOG_INFO("\t Found %s texture for material: %s", aiTextureTypeToString(t), matName ? matName : "");
@@ -274,6 +307,12 @@ static PhStatus _mesh_create_from_view(PhDeviceHandle hDevice, const PhMeshFileV
     fdn_threadpool_wait(&threadPool);
     fdn_threadpool_free(&threadPool);
     TextureLoadParamVec_free(&paramVec);
+
+    for (uint32_t i = 0; i < h->materialCount; i++)
+        for (uint32_t t = 0; t < AI_TEXTURE_TYPE_MAX; t++)
+            if (aliasOf[i][t] != t)
+                materials[i].textureHandles[t] = materials[i].textureHandles[aliasOf[i][t]];
+    free(aliasOf);
 
     MaterialVec_init(&out->materials);
     MaterialVec_reserve(&out->materials, h->materialCount);

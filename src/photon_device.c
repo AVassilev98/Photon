@@ -1421,7 +1421,7 @@ bool ph_device_supports_bc(PhDeviceHandle hDevice)
     return hDevice && hDevice->features.textureCompressionBC;
 }
 
-PhStatus ph_device_image_upload(PhDeviceHandle hDevice, void *cpuData, uint32_t size, PhImage *pImage)
+PhStatus ph_device_image_upload(PhDeviceHandle hDevice, const void *cpuData, uint32_t size, PhImage *pImage)
 {
     const uint64_t offset = 0;
     return ph_device_image_upload_levels(hDevice, cpuData, size, &offset, 1, pImage);

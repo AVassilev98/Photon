@@ -12,15 +12,21 @@ typedef struct PhVertex {
     vec3 position;
     vec3 normal;
     vec2 texCoord;
+    vec4 tangent;
 } PhVertex;
 FDN_SPAN_DEFINE(PhVertex, PhVertexSpan)
 FDN_SPAN_DEFINE(uint32_t, PhIndexSpan)
 
 
+#define PH_MATERIAL_NO_TEXTURE UINT32_MAX
+
 FDN_VEC_DEFINE(PhTexture, MatTexVec)
 typedef struct PhMaterial {
     char *name;
     uint32_t textureHandles[AI_TEXTURE_TYPE_MAX];
+    vec4 baseColorFactor;
+    float metallicFactor;
+    float roughnessFactor;
     MatTexVec textures;
     PhPerFrameResourceHandle descriptorHandle;
 } PhMaterial;
