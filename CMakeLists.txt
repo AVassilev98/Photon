@@ -136,6 +136,7 @@ add_library(photon
     src/photon_mesh.c
     src/photon_ktx2.c
     src/photon_mesh_file.c
+    src/photon_image.c
     src/photon_ubo.c
     src/vma.cpp
 )
